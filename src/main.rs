@@ -137,7 +137,11 @@ fn doctor(root: &Path) -> Result<(), String> {
         "film font atlases present",
         &mut failed,
     );
-    line(ffmpeg_available(), "ffmpeg available", &mut failed);
+    if ffmpeg_available() {
+        println!("ok   ffmpeg available");
+    } else {
+        println!("warn ffmpeg not found (needed for make film; set FFMPEG)");
+    }
     if failed.is_empty() {
         println!("COYOTE_VLA_DOCTOR verdict=pass");
         Ok(())
