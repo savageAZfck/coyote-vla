@@ -1,0 +1,37 @@
+[package]
+name = "coyote-vla"
+version = "0.1.0"
+edition = "2021"
+license-file = "PROP_LICENSE.txt"
+description = "Bare-Metal Apple Neural Engine Vision-Language-Action & Reversible Swarm Control Engine"
+
+[[bin]]
+name = "coyote-vla"
+path = "src/main.rs"
+
+[[bin]]
+name = "render-vla"
+path = "film/render_vla.rs"
+
+[dependencies]
+# Local upstream crates (never modified).
+coyote = { path = "/Users/adamclark/coyote", package = "coyote-lang" }
+mil_infer = { path = "/Users/adamclark/mil_spec/crates/mil_infer" }
+half = "2.7.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ring = "0.17.14"
+aes-gcm = "0.10"
+metal = "0.33.0"
+objc = "0.2"
+
+[package.metadata.coyote_vla]
+# Direct compile-time links (via Cargo path or #[path] modules) to the
+# untouched upstream trees:
+#   mil_spec:      /Users/adamclark/mil_spec
+#   coyote-apple:  /Users/adamclark/coyote-apple
+#   csp:           /Users/adamclark/csp
+mil_spec = "/Users/adamclark/mil_spec"
+coyote_apple = "/Users/adamclark/coyote-apple"
+csp = "/Users/adamclark/csp"
