@@ -1,5 +1,6 @@
 /target/
 /build/
+/dist/
 /witness/vla_trace.bin
 /witness/vla_flight_ledger.jsonl
 /witness/vla_certificate.json

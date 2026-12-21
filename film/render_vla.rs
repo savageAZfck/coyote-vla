@@ -7,13 +7,20 @@
 // Usage:
 //   render-vla [out.mp4] [width height fps seconds]
 //   render-vla stills <dir> [width height]
-// Defaults: /Users/adamclark/Desktop/coyote_vla_4k60.mp4, 3840x2160, 60 fps, 36 s.
-#![allow(dead_code)]
+// Defaults: build/film/coyote_vla_4k60.mp4, 3840x2160, 60 fps, 36 s.
+#![allow(
+    dead_code,
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::manual_clamp,
+    clippy::manual_range_contains,
+    clippy::never_loop
+)]
 
-#[path = "/Users/adamclark/csp/film/gfx.rs"]
-mod gfx;
 #[path = "audio_vla.rs"]
 mod audio;
+#[path = "../third_party/csp/film/gfx.rs"]
+mod gfx;
 
 use gfx::*;
 use std::collections::BTreeMap;
@@ -161,6 +168,31 @@ fn load_metrics(path: &str) -> Result<Metrics, String> {
     })
 }
 
+fn materialize_font(font_dir: &str, name: &str) -> Result<String, String> {
+    let base = std::path::Path::new(font_dir);
+    let raw = base.join(format!("{name}.bin"));
+    if raw.is_file() {
+        return Ok(raw.to_string_lossy().into_owned());
+    }
+    let gz = base.join(format!("{name}.bin.gz"));
+    if !gz.is_file() {
+        return Err(format!(
+            "missing font atlas {} ({name}.bin or .bin.gz); set VLA_FONTS",
+            gz.display()
+        ));
+    }
+    let out_dir = std::path::Path::new("build/film/fonts");
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let out = out_dir.join(format!("{name}.bin"));
+    let src = std::fs::File::open(&gz).map_err(|e| format!("open {}: {e}", gz.display()))?;
+    let mut decoder = flate2::read::GzDecoder::new(src);
+    let mut dst =
+        std::fs::File::create(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    std::io::copy(&mut decoder, &mut dst)
+        .map_err(|e| format!("decompress {}: {e}", gz.display()))?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
 struct Pre {
     f_display: Font,
     f_accent: Font,
@@ -185,18 +217,15 @@ impl Pre {
             .unwrap_or_else(|_| "witness/vla_certificate.json".to_string());
         let trace = load_trace(&trace_path)?;
         let m = load_metrics(&cert_path)?;
-        let font_dir = std::env::var("VLA_FONTS")
-            .unwrap_or_else(|_| "/Users/adamclark/csp/film/fonts".to_string());
-        for name in ["display.bin", "accent.bin", "medium.bin", "mono.bin"] {
-            let p = format!("{font_dir}/{name}");
-            if !std::path::Path::new(&p).exists() {
-                return Err(format!("missing font atlas {p}; set VLA_FONTS"));
-            }
-        }
-        let f_display = Font::load(&format!("{font_dir}/display.bin"));
-        let f_accent = Font::load(&format!("{font_dir}/accent.bin"));
-        let f_medium = Font::load(&format!("{font_dir}/medium.bin"));
-        let f_mono = Font::load(&format!("{font_dir}/mono.bin"));
+        let font_dir = std::env::var("VLA_FONTS").unwrap_or_else(|_| "film/fonts".to_string());
+        let display_path = materialize_font(&font_dir, "display")?;
+        let accent_path = materialize_font(&font_dir, "accent")?;
+        let medium_path = materialize_font(&font_dir, "medium")?;
+        let mono_path = materialize_font(&font_dir, "mono")?;
+        let f_display = Font::load(&display_path);
+        let f_accent = Font::load(&accent_path);
+        let f_medium = Font::load(&medium_path);
+        let f_mono = Font::load(&mono_path);
 
         let mut rej_cum = vec![0u32; TICKS];
         let mut op_cum = vec![0u32; TICKS];
@@ -570,7 +599,13 @@ fn draw_flight(
     let p = (tick as f32 + frac) / (TICKS - 1) as f32;
     c.fill_rect(x + 26.0, y + h - 40.0, w - 52.0, 3.0, BONE, 0.12 * env);
     c.fill_rect(x + 26.0, y + h - 41.0, (w - 52.0) * p, 4.0, JADE, 0.9 * env);
-    c.dot(x + 26.0 + (w - 52.0) * p, y + h - 39.0, 4.0, JADE_HOT, 0.9 * env);
+    c.dot(
+        x + 26.0 + (w - 52.0) * p,
+        y + h - 39.0,
+        4.0,
+        JADE_HOT,
+        0.9 * env,
+    );
 }
 
 fn draw_heatmap(
@@ -870,7 +905,16 @@ fn draw_vr(c: &mut Canvas, pre: &Pre, tick: usize, tr: TraceTick, env: f32, aler
         [0.03, 0.06, 0.07],
         0.86 * env,
     );
-    c.brackets(x + 26.0, sy - 20.0, w - 52.0, 34.0, 12.0, 1.6, st_col, 0.7 * env);
+    c.brackets(
+        x + 26.0,
+        sy - 20.0,
+        w - 52.0,
+        34.0,
+        12.0,
+        1.6,
+        st_col,
+        0.7 * env,
+    );
     c.text(
         x + 44.0,
         sy + 3.0,
@@ -966,7 +1010,14 @@ fn draw_vr(c: &mut Canvas, pre: &Pre, tick: usize, tr: TraceTick, env: f32, aler
     let bar_y = y + 270.0;
     let bar_w = w - 52.0;
     c.fill_rect(bar_x, bar_y, bar_w, 10.0, [0.04, 0.06, 0.07], 0.9 * env);
-    c.fill_rect(bar_x, bar_y, bar_w * (rej as f32 / 372.0), 10.0, VERM, 0.9 * env);
+    c.fill_rect(
+        bar_x,
+        bar_y,
+        bar_w * (rej as f32 / 372.0),
+        10.0,
+        VERM,
+        0.9 * env,
+    );
     for i in 0..372usize {
         let px = bar_x + bar_w * (i as f32 / 371.0);
         let on = (i as u32) < rej;
@@ -1095,7 +1146,11 @@ fn draw_footer(c: &mut Canvas, pre: &Pre, env: f32) {
         c.text(
             cx + 18.0,
             y + 58.0,
-            if label == "CONTROL STEP TIME" { 26.0 } else { 28.0 },
+            if label == "CONTROL STEP TIME" {
+                26.0
+            } else {
+                28.0
+            },
             &pre.f_display,
             &big,
             0.0,
@@ -1198,8 +1253,24 @@ fn draw_intro(c: &mut Canvas, pre: &Pre, t: f32) {
         let ts = 0.25 + i as f32 * 0.12;
         let la = a * smoothstep(ts, ts + 0.35, t);
         let y = 480.0 + i as f32 * 74.0;
-        c.dot(276.0, y - 7.0, 4.0, if i == 2 { VERM } else { JADE }, 0.9 * la);
-        c.text(304.0, y, 21.0, &pre.f_mono, line, 0.4, BONE, 0.95 * la, Align::Left);
+        c.dot(
+            276.0,
+            y - 7.0,
+            4.0,
+            if i == 2 { VERM } else { JADE },
+            0.9 * la,
+        );
+        c.text(
+            304.0,
+            y,
+            21.0,
+            &pre.f_mono,
+            line,
+            0.4,
+            BONE,
+            0.95 * la,
+            Align::Left,
+        );
     }
     c.hline(260.0, 786.0, 1400.0, 1.0, BONE, 0.16 * a);
     let note_a = a * smoothstep(0.85, 1.25, t);
@@ -1256,7 +1327,11 @@ fn find_ffmpeg() -> String {
             return p;
         }
     }
-    for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
+    for p in [
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ] {
         if std::path::Path::new(p).exists() {
             return p.to_string();
         }
@@ -1264,7 +1339,9 @@ fn find_ffmpeg() -> String {
     if let Ok(home) = std::env::var("HOME") {
         if let Ok(rd) = std::fs::read_dir(format!("{}/Library/Python", home)) {
             for v in rd.flatten() {
-                let base = v.path().join("lib/python/site-packages/imageio_ffmpeg/binaries");
+                let base = v
+                    .path()
+                    .join("lib/python/site-packages/imageio_ffmpeg/binaries");
                 if let Ok(rd3) = std::fs::read_dir(base) {
                     for f in rd3.flatten() {
                         let p = f.path();
@@ -1332,7 +1409,7 @@ fn main() {
     let out = args
         .get(1)
         .cloned()
-        .unwrap_or_else(|| "/Users/adamclark/Desktop/coyote_vla_4k60.mp4".to_string());
+        .unwrap_or_else(|| "build/film/coyote_vla_4k60.mp4".to_string());
     let w: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3840);
     let h: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2160);
     let fps: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60);

@@ -150,13 +150,7 @@ impl Objc {
     }
 
     fn ns_string(&self, s: &str) -> Id {
-        unsafe {
-            msg!((*const c_char) -> Id)(
-                self.ns_string,
-                self.sel_string,
-                cstr(s).as_ptr(),
-            )
-        }
+        unsafe { msg!((*const c_char) -> Id)(self.ns_string, self.sel_string, cstr(s).as_ptr()) }
     }
 
     fn ns_url(&self, path: &Path) -> Id {
@@ -176,12 +170,7 @@ impl Objc {
 
     fn ns_arr(&self, objs: &[Id]) -> Id {
         unsafe {
-            msg!((*const Id, usize) -> Id)(
-                self.ns_array,
-                self.sel_array,
-                objs.as_ptr(),
-                objs.len(),
-            )
+            msg!((*const Id, usize) -> Id)(self.ns_array, self.sel_array, objs.as_ptr(), objs.len())
         }
     }
 
@@ -256,9 +245,10 @@ impl IoApi {
         };
         Ok(IoApi {
             get_base: unsafe {
-                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Id) -> *mut c_void>(
-                    sym(hi, "IOSurfaceGetBaseAddress")?,
-                )
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Id) -> *mut c_void>(sym(
+                    hi,
+                    "IOSurfaceGetBaseAddress",
+                )?)
             },
             alloc_size: unsafe {
                 std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Id) -> usize>(sym(
@@ -267,9 +257,7 @@ impl IoApi {
                 )?)
             },
             cf_release: unsafe {
-                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Id)>(
-                    sym(hc, "CFRelease")?,
-                )
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Id)>(sym(hc, "CFRelease")?)
             },
         })
     }
@@ -278,11 +266,7 @@ impl IoApi {
 fn u64v(o: Id, name: &str) -> u64 {
     unsafe {
         let ns = objc_getClass(cstr("NSString").as_ptr());
-        let k = msg!((*const c_char) -> Id)(
-            ns,
-            selp("stringWithUTF8String:"),
-            cstr(name).as_ptr(),
-        );
+        let k = msg!((*const c_char) -> Id)(ns, selp("stringWithUTF8String:"), cstr(name).as_ptr());
         let v = msg!((Id) -> Id)(o, selp("valueForKey:"), k);
         if v.is_null() {
             0
@@ -629,9 +613,7 @@ impl AneHwxRunner {
         }
         for j in 0..64 {
             let bits = unsafe {
-                ptr::read_unaligned(
-                    self.output_base.add(self.output_offsets[j]) as *const u16
-                )
+                ptr::read_unaligned(self.output_base.add(self.output_offsets[j]) as *const u16)
             };
             out[j] = f16::from_bits(bits).to_f32();
         }
@@ -749,8 +731,7 @@ impl VlaPolicy {
         let cy_path = Path::new(cy_src);
         let src_text = std::fs::read_to_string(cy_path)
             .map_err(|e| format!("read {}: {e}", cy_path.display()))?;
-        let (parsed_src, ast) =
-            coyote::parser::parse_file(cy_path).map_err(|d| d.to_string())?;
+        let (parsed_src, ast) = coyote::parser::parse_file(cy_path).map_err(|d| d.to_string())?;
         let checked = coyote::typeck::check_all(&ast).map_err(|d| d.to_string())?;
         let ane_tp = checked
             .ane
@@ -770,7 +751,8 @@ impl VlaPolicy {
         let net_mil = ane_dir.join("net.mil");
         let hwx_path_buf = Path::new(build_root).join("hwx").join("policy_ane.macho");
         if let Some(parent) = hwx_path_buf.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         let hwx = mil_infer::hwx::emit_from_mil(
             net_mil.to_str().ok_or("bad net.mil path")?,
@@ -791,8 +773,8 @@ impl VlaPolicy {
         let weights_path = "cy/vla_policy_weights.safetensors";
         let cpu = IntegerCpuPolicy::from_weights(&format!("{weights_path}::w1"))?;
         let ane = AneHwxRunner::load_precompiled(&hwx_path_buf)?;
-        let weights_bytes = std::fs::read(weights_path)
-            .map_err(|e| format!("read {weights_path}: {e}"))?;
+        let weights_bytes =
+            std::fs::read(weights_path).map_err(|e| format!("read {weights_path}: {e}"))?;
 
         Ok(VlaPolicy {
             ane,
@@ -810,11 +792,7 @@ impl VlaPolicy {
 
     /// Live ANE + exact integer CPU pass, comparing the two on every tick.
     #[inline]
-    pub fn infer_ane_and_cpu(
-        &mut self,
-        x: &[i32; 96],
-        deltas: &mut [i32; 64],
-    ) -> Result<f32, ()> {
+    pub fn infer_ane_and_cpu(&mut self, x: &[i32; 96], deltas: &mut [i32; 64]) -> Result<f32, ()> {
         let mut bits = [0u16; 96];
         for i in 0..96 {
             bits[i] = f16::from_f32(x[i] as f32).to_bits();
@@ -853,7 +831,9 @@ impl VlaPolicy {
                 bits[i] = f16::from_f32(x[i] as f32).to_bits();
             }
             let mut ane_f = [0f32; 64];
-            self.ane.infer(&bits, &mut ane_f).map_err(|_| "ANE parity eval failed".to_string())?;
+            self.ane
+                .infer(&bits, &mut ane_f)
+                .map_err(|_| "ANE parity eval failed".to_string())?;
             let mut cpu_i = [0i32; 64];
             self.cpu.eval(&x, &mut cpu_i);
             let gpu_in: Vec<f32> = x.iter().map(|&q| q as f32).collect();

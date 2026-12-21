@@ -18,7 +18,9 @@ fail() {
 [ -f cy/vla_policy.cy ] || fail "missing cy/vla_policy.cy"
 
 LOG=$(mktemp)
-trap 'rm -f "$LOG"' EXIT
+VLOG=$(mktemp)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP" "$LOG" "$VLOG"' EXIT
 
 "$BIN" prove 2>&1 | tee "$LOG"
 rc=${PIPESTATUS[0]}
@@ -60,10 +62,36 @@ grep -q '"obstacle_collisions": 0' "$CERT" || fail "certificate collision proof 
 grep -q '"ledger_verified": true' "$CERT" || fail "certificate ledger proof missing"
 
 CY_SHA=$(shasum -a 256 cy/vla_policy.cy | awk '{print $1}')
+WEIGHTS_SHA=$(shasum -a 256 cy/vla_policy_weights.safetensors | awk '{print $1}')
 HWX_SHA=$(shasum -a 256 build/hwx/policy_ane.macho | awk '{print $1}')
 LEDGER_SHA=$(shasum -a 256 "$LEDGER" | awk '{print $1}')
+TRACE_SHA=$(shasum -a 256 "$TRACE" | awk '{print $1}')
 grep -q "\"cy_source_sha256\": \"$CY_SHA\"" "$CERT" || fail "certificate .cy SHA-256 mismatch"
+grep -q "\"weights_sha256\": \"$WEIGHTS_SHA\"" "$CERT" || fail "certificate weights SHA-256 mismatch"
 grep -q "\"hwx_binary_sha256\": \"$HWX_SHA\"" "$CERT" || fail "certificate HWX SHA-256 mismatch"
+grep -q '"hwx_binary_bytes": 65536' "$CERT" || fail "certificate HWX size mismatch"
 grep -q "\"ledger_sha256\": \"$LEDGER_SHA\"" "$CERT" || fail "certificate ledger SHA-256 mismatch"
+grep -q "\"trace_sha256\": \"$TRACE_SHA\"" "$CERT" || fail "certificate trace SHA-256 mismatch"
+
+# 6. Independent offline verifier, including tamper rejection.
+"$BIN" verify . > "$VLOG" 2>&1 || fail "offline witness verifier rejected the artifacts"
+grep -q '^COYOTE_VLA_VERIFY verdict=pass ' "$VLOG" || fail "offline verifier did not report pass"
+
+mkdir -p "$TMP/cy" "$TMP/build/hwx" "$TMP/witness"
+cp cy/vla_policy.cy cy/vla_policy_weights.safetensors "$TMP/cy/"
+cp build/hwx/policy_ane.macho "$TMP/build/hwx/"
+cp "$CERT" "$LEDGER" "$TRACE" "$TMP/witness/"
+"$BIN" verify "$TMP" > /dev/null 2>&1 || fail "clean witness copy did not verify"
+
+printf '\377' | dd of="$TMP/witness/vla_trace.bin" bs=1 seek=100 conv=notrunc 2>/dev/null
+if "$BIN" verify "$TMP" > /dev/null 2>&1; then
+  fail "tampered trace passed verification"
+fi
+cp "$TRACE" "$TMP/witness/vla_trace.bin"
+
+printf '\n' >> "$TMP/witness/vla_flight_ledger.jsonl"
+if "$BIN" verify "$TMP" > /dev/null 2>&1; then
+  fail "tampered ledger passed verification"
+fi
 
 echo "ALL COYOTE-VLA PROOFS PASSED"

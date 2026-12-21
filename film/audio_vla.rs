@@ -171,9 +171,17 @@ fn add_whoosh(buf: &mut Buf, t0: f32, dur: f32, amp: f32, reverse: bool) {
         let u = k as f32 / n as f32;
         let e = (u * std::f32::consts::PI).sin().powi(2) * amp;
         let nz = buf.noise();
-        let cutoff = if reverse { 0.02 + 0.24 * u } else { 0.26 - 0.24 * u };
+        let cutoff = if reverse {
+            0.02 + 0.24 * u
+        } else {
+            0.26 - 0.24 * u
+        };
         last += cutoff * (nz - last);
-        let pan = if reverse { -0.6 + 1.2 * u } else { 0.6 - 1.2 * u };
+        let pan = if reverse {
+            -0.6 + 1.2 * u
+        } else {
+            0.6 - 1.2 * u
+        };
         buf.pan(i0 + k, last * e, pan);
     }
 }
@@ -234,13 +242,25 @@ pub fn write_wav(path: &str) {
     // Packet ticks, slews, and the final resolve.
     for i in 0..72 {
         let t = 1.0 + i as f32 * 0.42;
-        add_tick(&mut buf, t, 0.030, if i % 2 == 0 { -0.7 } else { 0.7 }, 2200.0 + (i % 6) as f32 * 240.0);
+        add_tick(
+            &mut buf,
+            t,
+            0.030,
+            if i % 2 == 0 { -0.7 } else { 0.7 },
+            2200.0 + (i % 6) as f32 * 240.0,
+        );
     }
     add_whoosh(&mut buf, 11.0, 1.25, 0.20, true);
     add_whoosh(&mut buf, 23.0, 1.35, 0.20, true);
     add_whoosh(&mut buf, 32.0, 1.6, 0.10, false);
     add_riser(&mut buf, 29.8, 1.2, 0.07);
-    add_pad(&mut buf, &[50.0, 57.0, 62.0, 66.0, 69.0, 74.0], 31.0, 5.0, 0.060);
+    add_pad(
+        &mut buf,
+        &[50.0, 57.0, 62.0, 66.0, 69.0, 74.0],
+        31.0,
+        5.0,
+        0.060,
+    );
 
     // Stereo feedback delay.
     let n = buf.l.len();

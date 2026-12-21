@@ -2,6 +2,7 @@
 name = "coyote-vla"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.80"
 license-file = "PROP_LICENSE.txt"
 description = "Bare-Metal Apple Neural Engine Vision-Language-Action & Reversible Swarm Control Engine"
 
@@ -14,24 +15,21 @@ name = "render-vla"
 path = "film/render_vla.rs"
 
 [dependencies]
-# Local upstream crates (never modified).
-coyote = { path = "/Users/adamclark/coyote", package = "coyote-lang" }
-mil_infer = { path = "/Users/adamclark/mil_spec/crates/mil_infer" }
+# Self-contained vendored snapshots. No machine-specific paths.
+coyote = { path = "vendor/coyote", package = "coyote-lang" }
+mil_infer = { path = "vendor/mil_spec/crates/mil_infer" }
 half = "2.7.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 ring = "0.17.14"
-aes-gcm = "0.10"
 metal = "0.33.0"
 objc = "0.2"
+flate2 = "1"
 
 [package.metadata.coyote_vla]
-# Direct compile-time links (via Cargo path or #[path] modules) to the
-# untouched upstream trees:
-#   mil_spec:      /Users/adamclark/mil_spec
-#   coyote-apple:  /Users/adamclark/coyote-apple
-#   csp:           /Users/adamclark/csp
-mil_spec = "/Users/adamclark/mil_spec"
-coyote_apple = "/Users/adamclark/coyote-apple"
-csp = "/Users/adamclark/csp"
+# Vendored upstream snapshots. Original source trees are never modified.
+coyote_commit = "4e889b8fb6fcf657e27dcdd864d79446d631b894"
+mil_spec_commit = "6afdc02c5e5d789a0b9e0a1458ef60749ba5caf4"
+coyote_apple_commit = "6662af6f8c40d016ffc29d535b4896a7d8dc06e7"
+csp_commit = "44de315c373975e498c1dc8f83edea9a536858e5"

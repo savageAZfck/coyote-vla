@@ -15,9 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::alloc_count::{ALLOC_COUNT, COUNTING};
 use crate::ane_hwx_runner::{ParityResult, VlaPolicy};
-use crate::vr_operator::{
-    RejectReason, Verdict, VrOperator, FRAME_LEN, KIND_OPERATOR, KIND_RADIO,
-};
+use crate::vr_operator::{RejectReason, Verdict, VrOperator, FRAME_LEN, KIND_OPERATOR, KIND_RADIO};
 
 pub const TICKS: usize = 1024;
 pub const DRONES: usize = 16;
@@ -34,10 +32,26 @@ struct Obstacle {
 }
 
 const OBSTACLES: [Obstacle; 4] = [
-    Obstacle { x: -650, y: 0, r: 140 },
-    Obstacle { x: -150, y: 0, r: 140 },
-    Obstacle { x: 350, y: 0, r: 140 },
-    Obstacle { x: 800, y: 0, r: 110 },
+    Obstacle {
+        x: -650,
+        y: 0,
+        r: 140,
+    },
+    Obstacle {
+        x: -150,
+        y: 0,
+        r: 140,
+    },
+    Obstacle {
+        x: 350,
+        y: 0,
+        r: 140,
+    },
+    Obstacle {
+        x: 800,
+        y: 0,
+        r: 110,
+    },
 ];
 const OBST_INFLUENCE: i64 = 200;
 const OBST_PSHIFT: i64 = 7;
@@ -381,7 +395,10 @@ impl SwarmLoop {
             let status: u8;
             let mut kind = 0u8;
             match verdict {
-                Verdict::Accepted { kind: k, intent: it } => {
+                Verdict::Accepted {
+                    kind: k,
+                    intent: it,
+                } => {
                     accepted = true;
                     kind = k;
                     if k == KIND_OPERATOR {
@@ -446,7 +463,8 @@ impl SwarmLoop {
             // ── actuator_outflow + hash-chained witness entry ──────────
             let t_act = Instant::now();
             for j in 0..64usize {
-                actuator_abs_sum = actuator_abs_sum.wrapping_add(act_deltas[j].unsigned_abs() as u64);
+                actuator_abs_sum =
+                    actuator_abs_sum.wrapping_add(act_deltas[j].unsigned_abs() as u64);
             }
             let mut tr = TraceTick {
                 status,
@@ -628,7 +646,11 @@ fn build_schedule(vr: &VrOperator) -> Vec<ScheduledFrame> {
     };
     let mut schedule = vec![zero; TICKS];
     for t in 0..TICKS {
-        let kind = if t % 3 == 0 { KIND_RADIO } else { KIND_OPERATOR };
+        let kind = if t % 3 == 0 {
+            KIND_RADIO
+        } else {
+            KIND_OPERATOR
+        };
         let intent = ((t / 64) % 16) as u8;
         schedule[t].bytes = vr.build_packet(0, kind, intent, t as u32, false);
         schedule[t].len = FRAME_LEN;
@@ -639,7 +661,11 @@ fn build_schedule(vr: &VrOperator) -> Vec<ScheduledFrame> {
     }
     for (k, &t) in attack_ticks.iter().enumerate() {
         let atype = (k % 4) as u8;
-        let kind = if k % 2 == 0 { KIND_OPERATOR } else { KIND_RADIO };
+        let kind = if k % 2 == 0 {
+            KIND_OPERATOR
+        } else {
+            KIND_RADIO
+        };
         let intent = ((t / 64) % 16) as u8;
         let mut p = vr.build_packet(0, kind, intent, t as u32, atype == 3);
         let mut len = FRAME_LEN;
@@ -671,19 +697,27 @@ fn write_trace(path: &Path, report: &SwarmReport) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(b"VLATR1\0\0").map_err(|e| e.to_string())?;
-    w.write_all(&1u32.to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&(TICKS as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&(RECORD_SIZE as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-    w.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&1u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&(TICKS as u32).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&(RECORD_SIZE as u32).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&0u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
     for t in 0..report.ticks_run {
         let tr = report.trace[t];
-        w.write_all(&(tr.status as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&[tr.kind, tr.intent, 0, 0]).map_err(|e| e.to_string())?;
+        w.write_all(&(tr.status as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&[tr.kind, tr.intent, 0, 0])
+            .map_err(|e| e.to_string())?;
         for k in 0..STATE_WORDS {
-            w.write_all(&tr.state[k].to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(&tr.state[k].to_le_bytes())
+                .map_err(|e| e.to_string())?;
         }
         for j in 0..64usize {
-            w.write_all(&tr.deltas[j].to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(&tr.deltas[j].to_le_bytes())
+                .map_err(|e| e.to_string())?;
         }
     }
     w.flush().map_err(|e| e.to_string())?;
@@ -713,6 +747,9 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
     let ledger_path = Path::new("witness/vla_flight_ledger.jsonl");
     let cert_path = Path::new("witness/vla_certificate.json");
     write_trace(trace_path, &report)?;
+    let trace_bytes =
+        std::fs::read(trace_path).map_err(|e| format!("read {}: {e}", trace_path.display()))?;
+    let trace_sha = sha256_hex(&trace_bytes);
 
     let mut ledger_text = String::with_capacity(report.ticks_run * 210);
     for i in 0..report.ticks_run {
@@ -750,7 +787,8 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
     let collision_ok = report.obstacle_collisions == 0;
     let ledger_ok = report.ledger_verified && report.ledger_entries == TICKS;
     let run_ok = report.ticks_run == TICKS && report.error_code == 0;
-    let all_ok = parity_ok && alloc_ok && latency_ok && attack_ok && collision_ok && ledger_ok && run_ok;
+    let all_ok =
+        parity_ok && alloc_ok && latency_ok && attack_ok && collision_ok && ledger_ok && run_ok;
 
     let cert = json!({
         "schema": "coyote-vla-certificate-v1",
@@ -790,7 +828,8 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
             "ledger_head_sha256": ledger_head,
             "ledger_file": "witness/vla_flight_ledger.jsonl",
             "ledger_sha256": ledger_sha,
-            "trace_file": "witness/vla_trace.bin"
+            "trace_file": "witness/vla_trace.bin",
+            "trace_sha256": trace_sha
         },
         "rejections": {
             "spoofed": report.rejected_spoofed,
@@ -872,14 +911,57 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
 
     if !all_ok {
         let mut reasons: Vec<&str> = Vec::new();
-        if !run_ok { reasons.push("run"); }
-        if !parity_ok { reasons.push("parity"); }
-        if !alloc_ok { reasons.push("allocs"); }
-        if !latency_ok { reasons.push("latency"); }
-        if !attack_ok { reasons.push("attack"); }
-        if !collision_ok { reasons.push("collision"); }
-        if !ledger_ok { reasons.push("ledger"); }
+        if !run_ok {
+            reasons.push("run");
+        }
+        if !parity_ok {
+            reasons.push("parity");
+        }
+        if !alloc_ok {
+            reasons.push("allocs");
+        }
+        if !latency_ok {
+            reasons.push("latency");
+        }
+        if !attack_ok {
+            reasons.push("attack");
+        }
+        if !collision_ok {
+            reasons.push("collision");
+        }
+        if !ledger_ok {
+            reasons.push("ledger");
+        }
         return Err(format!("proof gates failed: {}", reasons.join(",")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_then_inverse_is_bit_exact() {
+        let mut state = initial_state();
+        for (i, word) in state.iter_mut().enumerate() {
+            *word = word.wrapping_mul(3).wrapping_add(i as i64 * 17);
+        }
+        let original = state;
+        let deltas: [i32; 64] = std::array::from_fn(|i| ((i as i32 * 37) % 23) - 11);
+        for tick in 0..8u32 {
+            step_forward(&mut state, tick, &deltas);
+            step_inverse(&mut state, tick, &deltas);
+            assert_eq!(state, original, "rollback differs at tick {tick}");
+        }
+    }
+
+    #[test]
+    fn feature_intent_is_one_hot() {
+        let state = initial_state();
+        let mut feat = [0i32; 96];
+        build_features(7, &state, 3, &mut feat);
+        assert_eq!(feat[80..96].iter().filter(|&&v| v == 1).count(), 1);
+        assert_eq!(feat[83], 1);
+    }
 }

@@ -178,12 +178,7 @@ impl VrOperator {
 
     /// Hot path. No Rust heap allocation. Rejected frames do not advance state.
     #[inline]
-    pub fn verify(
-        &mut self,
-        frame: &[u8; FRAME_LEN],
-        len: usize,
-        expected_tick: u32,
-    ) -> Verdict {
+    pub fn verify(&mut self, frame: &[u8; FRAME_LEN], len: usize, expected_tick: u32) -> Verdict {
         if len != FRAME_LEN {
             return Verdict::Rejected {
                 reason: RejectReason::Malformed,
@@ -290,5 +285,72 @@ impl VrOperator {
     #[inline]
     pub fn corrupt_magic(p: &mut [u8; FRAME_LEN]) {
         p[OFF_MAGIC] ^= 0xFF;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_frame_is_accepted_then_replay_rejected() {
+        let mut vr = VrOperator::new().expect("operator");
+        let packet = vr.build_packet(0, KIND_OPERATOR, 5, 12, false);
+        match vr.verify(&packet, FRAME_LEN, 12) {
+            Verdict::Accepted { kind, intent } => {
+                assert_eq!(kind, KIND_OPERATOR);
+                assert_eq!(intent, 5);
+            }
+            Verdict::Rejected { .. } => panic!("valid packet was rejected"),
+        }
+        assert!(matches!(
+            vr.verify(&packet, FRAME_LEN, 12),
+            Verdict::Rejected {
+                reason: RejectReason::Replayed
+            }
+        ));
+    }
+
+    #[test]
+    fn all_rejection_classes_are_covered() {
+        let mut vr = VrOperator::new().expect("operator");
+
+        let mut malformed = vr.build_packet(0, KIND_RADIO, 1, 7, false);
+        VrOperator::corrupt_magic(&mut malformed);
+        assert!(matches!(
+            vr.verify(&malformed, FRAME_LEN, 7),
+            Verdict::Rejected {
+                reason: RejectReason::Malformed
+            }
+        ));
+
+        let mut spoofed = vr.build_packet(0, KIND_RADIO, 1, 7, false);
+        VrOperator::corrupt_signature(&mut spoofed);
+        assert!(matches!(
+            vr.verify(&spoofed, FRAME_LEN, 7),
+            Verdict::Rejected {
+                reason: RejectReason::Spoofed
+            }
+        ));
+
+        let garbled = vr.build_packet(0, KIND_OPERATOR, 2, 8, true);
+        assert!(matches!(
+            vr.verify(&garbled, FRAME_LEN, 8),
+            Verdict::Rejected {
+                reason: RejectReason::YaoGarbled
+            }
+        ));
+
+        let valid = vr.build_packet(0, KIND_RADIO, 3, 9, false);
+        assert!(matches!(
+            vr.verify(&valid, FRAME_LEN, 9),
+            Verdict::Accepted { .. }
+        ));
+        assert!(matches!(
+            vr.verify(&valid, FRAME_LEN, 9),
+            Verdict::Rejected {
+                reason: RejectReason::Replayed
+            }
+        ));
     }
 }
