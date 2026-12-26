@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vla"
-version = "1.1.0"
+version = "1.2.1"
 dependencies = [
  "coyote-lang",
  "flate2",

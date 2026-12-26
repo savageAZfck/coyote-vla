@@ -100,6 +100,8 @@ pub fn random_key_seed() -> Result<[u8; 32], String> {
 }
 
 /// Parse `prove [root] [--drones N] [--key-seed-file PATH] [--demo-keys] [--hardware TARGET]`.
+/// Hardware targets: `udp:HOST:PORT`, `serial:/dev/PATH`, `mavlink:udp:HOST:PORT`,
+/// or `mavlink:serial:/dev/PATH`.
 pub fn parse_prove_args(args: &[String]) -> Result<RunConfig, String> {
     let mut root: Option<PathBuf> = None;
     let mut drones = match std::env::var("COYOTE_VLA_DRONES") {

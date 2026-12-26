@@ -96,8 +96,10 @@ grep -q '"key_mode": "external"' "$CERT" || fail "certificate key mode is not ex
 grep -q '"frame_version": 2' "$CERT" || fail "certificate frame version missing"
 grep -q '"hardware_errors": 0' "$CERT" || fail "certificate hardware errors present"
 grep -q '"hardware_packets": 0' "$CERT" || fail "certificate unexpected hardware packets"
+grep -q '"hardware_frames": 0' "$CERT" || fail "certificate unexpected hardware frames"
+grep -q '"hardware_suppressed": 0' "$CERT" || fail "certificate unexpected suppressed hardware output"
 grep -q '"hardware_target": "none"' "$CERT" || fail "certificate hardware target missing"
-grep -q 'COYOTE_VLA_HARDWARE target=none packets=0 errors=0' "$LOG" || fail "hardware line missing"
+grep -q 'COYOTE_VLA_HARDWARE target=none packets=0 frames=0 suppressed=0 errors=0' "$LOG" || fail "hardware line missing"
 
 CY_SHA=$(shasum -a 256 cy/vla_policy.cy | awk '{print $1}')
 WEIGHTS_SHA=$(shasum -a 256 cy/vla_policy_weights.safetensors | awk '{print $1}')

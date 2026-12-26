@@ -27,7 +27,9 @@ The security-relevant parts are:
 
 - `--hardware udp:HOST:PORT` sends one `COYOTE-HW1` datagram per squad per tick.
 - `--hardware serial:/dev/PATH` writes the same 536-byte packets to a serial device. Configure the line rate and raw mode before launch (for example with `stty`).
-- Rejected or jammed ticks send held state with zero actuator deltas. The flag byte and ledger status field tell the bridge whether the frame was committed.
+- `--hardware mavlink:udp:HOST:PORT` sends standard MAVLink v2 frames: a GCS `HEARTBEAT` at tick 0 and every 100 ticks, plus one `SET_ATTITUDE_TARGET` per drone per tick.
+- `--hardware mavlink:serial:/dev/PATH` writes the same MAVLink v2 frame stream to a serial device. Aliases `mavlink-udp:` and `mavlink-serial:` are accepted.
+- Rejected or jammed ticks send held state with zero actuator deltas in `COYOTE-HW1`. In MAVLink mode they send no `SET_ATTITUDE_TARGET` actuator commands and keep only the periodic GCS heartbeat. The autopilot must hold its last setpoint or use its own offboard timeout and failsafe. The certificate counts suppressed squad ticks in `hardware_suppressed`. The frames are not signed by MAVLink 2 message signing.
 - UDP is unencrypted and unauthenticated. Send it only over a trusted local link or tunnel. Secure the serial device path.
 - A failed hardware write or send stops the run and marks the proof failed (`hardware_errors > 0`, exit code 1).
 

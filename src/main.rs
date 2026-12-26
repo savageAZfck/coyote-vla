@@ -42,7 +42,7 @@ fn root_arg(args: &[String]) -> Result<PathBuf, String> {
 fn print_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(
         out,
-        "usage: coyote-vla [prove [root] [--drones N] [--key-seed-file PATH] [--demo-keys] [--hardware udp:HOST:PORT|serial:/dev/PATH] | verify [root] | doctor [root] | version | help]"
+        "usage: coyote-vla [prove [root] [--drones N] [--key-seed-file PATH] [--demo-keys] [--hardware udp:HOST:PORT|serial:/dev/PATH|mavlink:udp:HOST:PORT|mavlink:serial:/dev/PATH] | verify [root] | doctor [root] | version | help]"
     )
 }
 

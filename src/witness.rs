@@ -185,6 +185,8 @@ pub fn verify(root: &Path) -> Result<String, String> {
     let _min_obstacle_margin = need_i64(proofs, "min_obstacle_margin2_q16")?;
     let _min_geofence_margin = need_i64(proofs, "min_geofence_margin_q16")?;
     let hardware_packets = need_u64(proofs, "hardware_packets")?;
+    let hardware_frames = need_u64(proofs, "hardware_frames")?;
+    let hardware_suppressed = need_u64(proofs, "hardware_suppressed")?;
     if need_u64(proofs, "hardware_errors")? != 0 {
         return Err("certificate records hardware output errors".into());
     }
@@ -223,11 +225,22 @@ pub fn verify(root: &Path) -> Result<String, String> {
     if hardware_target.is_empty() {
         return Err("certificate deployment hardware_target is empty".into());
     }
-    if hardware_target == "none" && hardware_packets != 0 {
-        return Err("certificate sent hardware packets with target none".into());
+    if hardware_target == "none"
+        && (hardware_packets != 0 || hardware_frames != 0 || hardware_suppressed != 0)
+    {
+        return Err("certificate sent hardware output with target none".into());
     }
-    if hardware_target != "none" && hardware_packets == 0 {
-        return Err("certificate hardware target sent no packets".into());
+    if hardware_target != "none" && (hardware_packets == 0 || hardware_frames == 0) {
+        return Err("certificate hardware target sent no output".into());
+    }
+    if hardware_target.starts_with("mavlink:") && hardware_suppressed == 0 {
+        return Err("certificate MAVLink output did not suppress rejected commands".into());
+    }
+    if hardware_target != "none"
+        && !hardware_target.starts_with("mavlink:")
+        && hardware_suppressed != 0
+    {
+        return Err("certificate non-MAVLink output reports suppressed commands".into());
     }
 
     // Ledger verification: hash chain plus actual rejection taxonomy.

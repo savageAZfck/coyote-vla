@@ -35,12 +35,16 @@ Examples:
 # Repeatable test run with public demo keys (never use on real hardware)
 ./target/release/coyote-vla prove --demo-keys
 
-# Stream committed actuator packets to an autopilot bridge over UDP
+# Stream COYOTE-HW1 packets to an autopilot bridge over UDP
 ./target/release/coyote-vla prove --hardware udp:192.168.1.50:14550
 
-# Stream to a serial companion link (configure stty raw and baud first)
+# Stream COYOTE-HW1 to a serial companion link (configure stty raw and baud first)
 stty -f /dev/cu.usbmodem1 921600 raw
 ./target/release/coyote-vla prove --hardware serial:/dev/cu.usbmodem1
+
+# Send MAVLink v2 directly to PX4 or ArduPilot over UDP or serial
+./target/release/coyote-vla prove --hardware mavlink:udp:192.168.1.50:14550
+./target/release/coyote-vla prove --hardware mavlink:serial:/dev/cu.usbmodem1
 ```
 
 Environment variables:
@@ -102,7 +106,16 @@ The ANE graph is fixed at 96 inputs and 64 outputs. The loop scales by tiling 16
 
 ## Hardware output link
 
-`src/hardware.rs` sends one `COYOTE-HW1` packet per squad per tick:
+`src/hardware.rs` supports two output protocols over UDP or serial:
+
+- `COYOTE-HW1`: compact binary bridge protocol, one packet per 16-drone squad per tick.
+- `MAVLink v2`: standard MAVLink frames for PX4 and ArduPilot, one `SET_ATTITUDE_TARGET` per drone per committed tick plus periodic GCS `HEARTBEAT` frames. Rejected or jammed ticks send no actuator commands.
+
+Use `udp:HOST:PORT` or `serial:/dev/PATH` for `COYOTE-HW1`. Use `mavlink:udp:HOST:PORT` or `mavlink:serial:/dev/PATH` for MAVLink v2. The aliases `mavlink-udp:` and `mavlink-serial:` are also accepted.
+
+### COYOTE-HW1
+
+One `COYOTE-HW1` packet is sent per squad per tick:
 
 | Field | Size | Meaning |
 | --- | --- | --- |
@@ -120,6 +133,44 @@ The ANE graph is fixed at 96 inputs and 64 outputs. The loop scales by tiling 16
 - **UDP:** `--hardware udp:HOST:PORT` sends one datagram per squad per tick. The loopback test receives and checks committed and held packets on a real UDP socket. A 256-drone proof sent 16,384 packets with zero errors, zero hot-loop allocations, and zero parity error; a 16-drone proof sent 1,024 packets with the same result.
 - **Serial:** `--hardware serial:/dev/PATH` opens the device for writing and writes the same packets. Configure the line rate and raw mode before launch (for example `stty -f /dev/cu.usbmodem1 921600 raw`). A 16-drone serial-file proof wrote 548,864 bytes (1,024 frames of 536 bytes) with zero errors; the serial writer also has a file-backed unit test.
 - **Bridge contract:** translate each packet to your autopilot's native protocol. When `flags & 1 == 0`, the tick was rejected or jammed: keep the previous output or hold safe state and do not apply the zero deltas.
+- **Failure policy:** a send or write error stops the run and fails the proof.
+
+### MAVLink v2
+
+MAVLink v2 mode writes standard frames with STX `0xFD`, payload truncation, and CRC-16/MCRF4XX including the message `CRC_EXTRA` byte. No MAVLink signing is applied.
+
+| Message | ID | CRC_EXTRA | Payload | When |
+| --- | --- | --- | --- | --- |
+| `HEARTBEAT` | 0 | 50 | 9 bytes | Tick 0 and every 100 ticks on squad 0 |
+| `SET_ATTITUDE_TARGET` | 82 | 49 | 39 bytes (base fields) | Every drone every tick |
+
+Sender identity is sysid `255` (GCS), compid `190` (`MAV_COMP_ID_MISSIONPLANNER`). `HEARTBEAT` uses type `6` (GCS), autopilot `8` (invalid), base_mode `0`, custom_mode `0`, system_status `4` (active), mavlink_version `3`.
+
+`SET_ATTITUDE_TARGET` field mapping:
+
+| Field | Value |
+| --- | --- |
+| `time_boot_ms` | control tick number |
+| `target_system` | `(global drone index % 255) + 1` |
+| `target_component` | `1` (autopilot) |
+| `type_mask` | `0x80` (ignore attitude quaternion, use body rates and thrust) |
+| `q` | `(1, 0, 0, 0)`, ignored |
+| `body_roll_rate` | `clamp(d1 / 64.0, -1.0, 1.0)` rad/s |
+| `body_pitch_rate` | `clamp(d2 / 64.0, -1.0, 1.0)` rad/s |
+| `body_yaw_rate` | `clamp(d3 / 64.0, -1.0, 1.0)` rad/s |
+| `thrust` | `clamp(0.5 + d0 / 128.0, 0.0, 1.0)` |
+
+`d0..d3` are the policy actuator deltas (thrust, roll, pitch, yaw) in `-64..=64`. The sequence byte increments for every MAVLink frame sent by the GCS component.
+
+**Rejected and jammed ticks:** the engine sends no `SET_ATTITUDE_TARGET` commands for a rejected or jammed tick. It does not invent zero or neutral thrust. The periodic GCS heartbeat continues on schedule. The autopilot keeps its last setpoint or enters its offboard timeout and failsafe. The certificate records each suppressed squad tick in `hardware_suppressed`. With 16 drones and the default proof, 399 rejected/jammed ticks were suppressed.
+
+- **PX4:** `SET_ATTITUDE_TARGET` is accepted in Offboard mode with body rates plus thrust. Send to the autopilot MAVLink endpoint or offboard UDP port. Configure the Offboard loss timeout and failsafe for your aircraft.
+- **ArduPilot:** `SET_ATTITUDE_TARGET` is accepted in Guided or Guided_NoGPS mode with `type_mask = 0x80`. Configure the Guided/Offboard failsafe for your aircraft.
+- **Target IDs:** MAVLink `target_system` is 8 bits. For more than 255 nodes on one link, use a MAVLink router or split links so each vehicle has a unique system id.
+- **UDP:** one MAVLink frame per datagram. For a 16-drone proof, 1,024 ticks sent 10,011 frames (10,000 committed commands plus 11 heartbeats), suppressed 399 rejected/jammed ticks, with zero errors and zero hot-loop allocations.
+- **Serial:** back-to-back MAVLink frames in one byte stream. For a 16-drone proof, the stream was 510,231 bytes (11 heartbeat frames of 21 bytes plus 10,000 command frames of 51 bytes), suppressed 399 ticks, with zero errors. Rejected serial ticks write no actuator bytes.
+- **Loopback framing tests:** unit tests parse live UDP datagrams and serial bytes, verify CRCs and message fields, compare a heartbeat frame against the published MAVLink v2 reference bytes, and confirm that rejected/jammed ticks send only a due heartbeat and never send `SET_ATTITUDE_TARGET` frames.
+- **PX4 SITL smoke test:** `make px4-smoke` runs the real `coyote-vla prove` path with 16 drones and MAVLink UDP output to a local UDP endpoint. It decodes every datagram and requires 11 GCS heartbeats, 10,000 `SET_ATTITUDE_TARGET` frames, valid CRCs and sequence bytes, 625 commands per target system, and the proof record `frames=10011 suppressed=399 errors=0`. To forward each validated frame to a running PX4 SITL MAVLink port, set `PX4_SITL_UDP=127.0.0.1:14540` (or your PX4 SITL UDP endpoint).
 - **Failure policy:** a send or write error stops the run and fails the proof.
 
 ## Jamming model
@@ -156,10 +207,26 @@ The proof gate requires the self-test to pass and `safety_violations == 0`.
 - 93 spoofed, 93 replayed, 93 malformed, 93 Yao-garbled, and `jammed > 0`.
 - `rollbacks == rejected`.
 - Zero obstacle collisions, zero geofence breaches, zero safety violations.
-- Certificate v2 with matching SHA-256 values, ledger head, `key_mode: external`, `frame_version: 2`, and `hardware_errors: 0`.
+- Certificate v2 with matching SHA-256 values, ledger head, `key_mode: external`, `frame_version: 2`, `hardware_packets: 0`, `hardware_frames: 0`, `hardware_suppressed: 0`, and `hardware_errors: 0` for the default no-hardware run.
 - Offline verifier accepts a clean copy and rejects tampered trace and ledger copies.
 
-`./target/release/coyote-vla prove` also enforces the same latency bounds and `hardware_packets == ticks * squads` when a hardware target is set.
+`./target/release/coyote-vla prove` also enforces the same latency bounds. With a hardware target, it requires `hardware_packets == ticks * squads`, `hardware_frames > 0`, and `hardware_errors == 0`. MAVLink targets must also record `hardware_suppressed > 0`.
+
+## PX4 SITL smoke test
+
+```sh
+make px4-smoke
+```
+
+This builds `coyote-vla`, runs `tests/px4_sitl_smoke.rs` with `--ignored`, and exits non-zero on any bad frame or count. The test binds `127.0.0.1:0` as the MAVLink UDP receiver, runs `coyote-vla prove <temp-root> --drones 16 --demo-keys --hardware mavlink:udp:127.0.0.1:PORT`, and validates all frames while the proof runs. It uses a temporary root, so it does not overwrite your default `witness/` artifacts.
+
+If PX4 SITL is running, forward every validated frame to its MAVLink port:
+
+```sh
+PX4_SITL_UDP=127.0.0.1:14540 make px4-smoke
+```
+
+The smoke test checks coyote-vla's UDP frame stream. It does not arm or fly a vehicle in PX4 SITL. Configure PX4 Offboard/Guided mode and failsafes separately for a flight test.
 
 ## Release workflow
 

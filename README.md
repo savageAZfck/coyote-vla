@@ -19,6 +19,7 @@ Requirements:
 make build      # release binaries
 make test       # unit tests
 make prove      # full hardware proof: 256 drones, jamming, safety, rollback
+make px4-smoke  # PX4 SITL UDP smoke test: decode MAVLink heartbeat + commands
 make verify     # re-verify the existing witness artifacts
 make check      # format, clippy, unit tests, and full proof
 make film       # render the 36-second 4K60 film
@@ -42,9 +43,13 @@ make clean
 chmod 600 /path/to/vla-node-seed.hex
 ./target/release/coyote-vla prove --drones 1024 --key-seed-file /path/to/vla-node-seed.hex
 
-# Stream committed actuator packets to real hardware over UDP or serial
+# Stream COYOTE-HW1 packets to real hardware over UDP or serial
 ./target/release/coyote-vla prove --hardware udp:192.168.1.50:14550
 ./target/release/coyote-vla prove --hardware serial:/dev/cu.usbmodem1
+
+# Send MAVLink v2 directly to PX4 or ArduPilot over UDP or serial
+./target/release/coyote-vla prove --hardware mavlink:udp:192.168.1.50:14550
+./target/release/coyote-vla prove --hardware mavlink:serial:/dev/cu.usbmodem1
 
 # Explicit public demo keys for repeatable tests only
 ./target/release/coyote-vla prove --demo-keys
@@ -65,7 +70,7 @@ COYOTE_VLA_DRONES=1024 COYOTE_VLA_KEY_SEED_FILE=/path/to/vla-node-seed.hex \
 | `src/geofence.rs` | Local keep-in boundary for every drone. The proof records `geofence_breaches == 0` and the minimum geofence margin. |
 | `src/safety.rs` | SafeVLA-style fail-closed action monitor. Every actuator lane is checked against `MAX_ABS_DELTA = 64` before commit; a self-test runs on startup and the proof requires zero live violations. |
 | `src/mesh.rs` | Deterministic jamming model for the squad radio mesh. Three blackout windows drop selected squad frames at any swarm size; rejected frames do not advance replay state and trigger exact uncall rollback. |
-| `src/hardware.rs` | Real hardware actuator output link. Sends one 536-byte `COYOTE-HW1` packet per squad per tick over UDP or serial; rejected or jammed ticks send held state with zero deltas. |
+| `src/hardware.rs` | Real hardware actuator output link. Sends `COYOTE-HW1` packets or MAVLink v2 `HEARTBEAT` plus `SET_ATTITUDE_TARGET` frames over UDP or serial. Rejected or jammed ticks send a held `COYOTE-HW1` packet with zero deltas, or suppress MAVLink actuator commands and keep the heartbeat. |
 | `src/vr_operator.rs` | 160-byte frame v2 codec with 16-bit node ids, per-node Ed25519 keys, per-node replay windows, and the Yao-style ciphertext gate. |
 | `src/swarm_loop.rs` | Fixed-capacity ring buffer, tiled 16-drone-squad ANE evaluation, reversible swarm dynamics, hardware output, per-phase nanosecond timings, SHA-256 hash-chained ledger, trace v2 and certificate v2 writers. |
 | `src/witness.rs` | Offline verifier for certificate v2, dynamic drone/squad counts, ledger chain, rejection taxonomy, trace v2, hardware output counts, frame version, and artifact SHA-256 bindings. |
@@ -77,6 +82,7 @@ Supporting files:
 
 - `src/ane_hwx_runner.rs` - compiles `cy/vla_policy.cy` to `build/hwx/policy_ane.macho`, binds wired IOSurface buffers, loads one retained `_ANERequest`, runs the NPU pass, and cross-checks the exact integer CPU evaluator.
 - `tests/prove_vla_swarm.sh` - fail-closed end-to-end gate for `make prove`.
+- `tests/px4_sitl_smoke.sh` and `tests/px4_sitl_smoke.rs` - PX4 SITL UDP smoke test. It binds a local UDP endpoint, runs `coyote-vla prove` with MAVLink output, and decodes every heartbeat and `SET_ATTITUDE_TARGET` frame. Set `PX4_SITL_UDP=127.0.0.1:14540` to forward each validated frame to a running PX4 SITL MAVLink port.
 - `scripts/package.sh` - checksummed release tarball.
 - `film/render_vla.rs`, `film/audio_vla.rs`, `film/fonts/*.bin.gz` - pure-Rust 4K60 film pipeline. It reads trace v2 and shows lane 1 of the 16-squad formation as the live view.
 - `vendor/coyote`, `vendor/mil_spec`, `third_party/coyote-apple`, `third_party/csp` - vendored upstream crate snapshots and licenses.
@@ -97,7 +103,7 @@ Measured on an Apple M4 MacBook Air (16 GB, arm64) with the release build on 202
 | Hot-loop heap allocations | `hot_loop_allocs == 0` |
 | Three-plane parity | ANE HWX == Metal GPU == exact integer CPU, `max|Δ| == 0.000000` over 24 vectors |
 | Live ANE vs CPU parity | `0.000000` over all 1,024 ticks |
-| Control tick latency | p50 `1.091 ms`, p99 `2.386 ms`, max `2.690 ms` (varies slightly per run) |
+| Control tick latency | p50 `1.127 ms`, p99 `2.495 ms`, max `2.777 ms` (varies slightly per run) |
 | Adversarial + jamming packets | 399 / 399 rejected: 93 spoofed, 93 replayed, 93 malformed, 93 Yao-garbled, 27 jammed |
 | Reversible rollback | 399 rollbacks, `xor_diff == 0`, bit-exact restoration |
 | Obstacle avoidance | 0 collisions across all 256 drones; minimum margin2 `44,829` |
@@ -107,7 +113,8 @@ Measured on an Apple M4 MacBook Air (16 GB, arm64) with the release build on 202
 | Trace v2 | `witness/vla_trace.bin`, 8,396,824 bytes |
 | Witness ledger | 1,024 hash-chained entries, `ledger_verified == true` |
 | Node key source | `make prove` uses a temporary external seed (`key_mode: external`); plain CLI runs use OS-random keys; demo keys need `--demo-keys` |
-| Hardware output | 256-drone proof with UDP target sent 16,384 packets, 0 errors, 0 hot-loop allocations; serial file proof wrote 548,864 bytes for 1,024 frames; loopback test verifies committed and held frames |
+| Hardware output | COYOTE-HW1: 256-drone UDP proof sent 16,384 packets, 0 errors, 0 hot-loop allocations; serial proof wrote 548,864 bytes. MAVLink v2: 16-drone UDP and serial proofs sent 10,011 frames each (10,000 committed commands plus 11 heartbeats), suppressed 399 rejected/jammed ticks, 0 errors, 0 hot-loop allocations; loopback tests verify that rejected ticks send no actuator commands |
+| PX4 SITL smoke test | `make px4-smoke` decoded 11 heartbeats and 10,000 `SET_ATTITUDE_TARGET` frames over UDP, with valid CRCs, contiguous sequence bytes, and 625 commands per target system |
 | Certificate | `witness/vla_certificate.json`, schema `coyote-vla-certificate-v2`, `frame_version: 2`, verdict `pass` |
 | Offline verifier | accepts the witness set and rejects tampered copies |
 
@@ -128,7 +135,7 @@ The ANE policy graph is a single 96-input / 64-output exact matmul with f16-safe
 5. Frames use v2 with a 16-bit node id. They are signed with Ed25519, checked against per-node replay windows and the Yao-style gate, and rejected if the deterministic mesh jamming window is active.
 6. Every rejected or jammed tick runs a tentative forward step followed by the bit-exact inverse. State XOR difference must be zero.
 7. A fail-closed action monitor checks all `4 * N` actuator lanes before commit; the geofence and obstacle margins are audited on the live state every tick.
-8. Committed actuator frames go out on the real hardware link as one `COYOTE-HW1` packet per squad per tick over UDP or serial. Rejected or jammed ticks send held state with zero deltas.
+8. Committed actuator frames go out on the real hardware link over UDP or serial. `COYOTE-HW1` sends one packet per squad per tick, with a held packet of zero deltas for rejected or jammed ticks. MAVLink v2 sends a GCS heartbeat every 100 ticks plus one `SET_ATTITUDE_TARGET` per drone per committed tick. Rejected or jammed ticks suppress MAVLink actuator commands and keep only the heartbeat, so the autopilot holds its last setpoint or uses its own failsafe.
 9. State and deltas are captured in trace v2 and bound into the SHA-256 hash-chained ledger and certificate v2.
 
 Trace v2 header: magic `VLATR1\0\0`, version `2`, ticks, record size, drones. Each record stores status, kind, intent, the full state vector, and the full delta vector. The ledger state digest covers both.
@@ -144,7 +151,7 @@ Trace v2 header: magic `VLATR1\0\0`, version `2`, ticks, record size, drones. Ea
 - `witness/vla_trace.bin`
 - the 1,024-entry ledger head hash
 
-It also records deployment counts, key mode (`random`, `external`, or `demo`), key-root hash, frame version 2, hardware target, hardware packet and error counts, phase timing percentiles, rejection taxonomy (including jammed frames), safety and geofence results, and the exact drone/squad counts. The offline verifier recomputes the ledger hash chain, cross-checks every trace state digest against the ledger, derives acceptance and rejection counts from the ledger instead of trusting the certificate, verifies the trace v2 header and record size, checks hardware target/packet consistency, and checks all artifact SHA-256 values.
+It also records deployment counts, key mode (`random`, `external`, or `demo`), key-root hash, frame version 2, hardware target, hardware packet, frame, suppressed, and error counts, phase timing percentiles, rejection taxonomy (including jammed frames), safety and geofence results, and the exact drone/squad counts. The offline verifier recomputes the ledger hash chain, cross-checks every trace state digest against the ledger, derives acceptance and rejection counts from the ledger instead of trusting the certificate, verifies the trace v2 header and record size, checks hardware target/packet consistency, and checks all artifact SHA-256 values.
 
 Verify existing artifacts without re-running the engine:
 

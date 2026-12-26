@@ -108,6 +108,8 @@ pub struct SwarmReport {
     pub safety_violations: u64,
     pub safety_selftest: bool,
     pub hardware_packets: u64,
+    pub hardware_frames: u64,
+    pub hardware_suppressed: u64,
     pub hardware_errors: u64,
     pub intent_overrides: u64,
     pub actuator_abs_sum: u64,
@@ -354,6 +356,8 @@ impl SwarmLoop {
         let mut intent_overrides = 0u64;
         let mut actuator_abs_sum = 0u64;
         let mut hardware_packets = 0u64;
+        let mut hardware_frames = 0u64;
+        let mut hardware_suppressed = 0u64;
         let mut hardware_errors = 0u64;
         let mut ticks_run = 0usize;
         let mut error_code = 0u32;
@@ -519,7 +523,7 @@ impl SwarmLoop {
             }
             let vr_dt = t_vr.elapsed().as_nanos() as u64;
 
-            // Real hardware output link: one frame per squad per tick.
+            // Real hardware output link: one squad output per tick.
             if let Some(hw) = self.hardware.as_mut() {
                 let state = &self.state;
                 for squad in 0..self.squads {
@@ -533,7 +537,11 @@ impl SwarmLoop {
                         &deltas,
                         committed,
                     ) {
-                        Ok(()) => hardware_packets += 1,
+                        Ok((n, suppressed)) => {
+                            hardware_packets += 1;
+                            hardware_frames += n;
+                            hardware_suppressed += suppressed;
+                        }
                         Err(_) => {
                             hardware_errors += 1;
                             error_code = 2;
@@ -705,6 +713,8 @@ impl SwarmLoop {
             safety_violations: self.safety.violations,
             safety_selftest: self.safety.selftest,
             hardware_packets,
+            hardware_frames,
+            hardware_suppressed,
             hardware_errors,
             intent_overrides,
             actuator_abs_sum,
@@ -856,10 +866,6 @@ pub fn run_proof(config: &RunConfig) -> Result<(), String> {
     let vr = VrOperator::new_with_seed(drones, Some(config.key_seed))?;
     let key_root = vr.key_root;
     let schedule = build_schedule(&vr, drones, squads);
-    let hardware_label = match config.hardware.as_ref() {
-        Some(t) => t.label(),
-        None => "none".to_string(),
-    };
     let hardware = match config.hardware.as_ref() {
         Some(t) => Some(HardwareLink::open(t)?),
         None => None,
@@ -920,8 +926,22 @@ pub fn run_proof(config: &RunConfig) -> Result<(), String> {
         && report.safety_checks == TICKS as u64;
     let mesh_ok = report.rejected_jammed > 0;
     let ledger_ok = report.ledger_verified && report.ledger_entries == TICKS;
-    let hardware_ok = report.hardware_errors == 0
-        && (config.hardware.is_none() || report.hardware_packets == (TICKS * squads) as u64);
+    let hardware_label = match config.hardware.as_ref() {
+        Some(t) => t.label(),
+        None => "none".to_string(),
+    };
+    let is_mavlink = hardware_label.starts_with("mavlink:");
+    let hardware_ok = if config.hardware.is_none() {
+        report.hardware_errors == 0
+            && report.hardware_packets == 0
+            && report.hardware_frames == 0
+            && report.hardware_suppressed == 0
+    } else {
+        report.hardware_errors == 0
+            && report.hardware_packets == (TICKS * squads) as u64
+            && report.hardware_frames > 0
+            && (!is_mavlink || report.hardware_suppressed > 0)
+    };
     let run_ok = report.ticks_run == TICKS && report.error_code == 0;
     let all_ok = parity_ok
         && alloc_ok
@@ -982,6 +1002,8 @@ pub fn run_proof(config: &RunConfig) -> Result<(), String> {
             "safety_violations": report.safety_violations,
             "safety_selftest": report.safety_selftest,
             "hardware_packets": report.hardware_packets,
+            "hardware_frames": report.hardware_frames,
+            "hardware_suppressed": report.hardware_suppressed,
             "hardware_errors": report.hardware_errors,
             "mesh_verified": mesh_ok,
             "intent_overrides": report.intent_overrides,
@@ -1081,8 +1103,12 @@ pub fn run_proof(config: &RunConfig) -> Result<(), String> {
         report.actuator_p99_ns
     );
     println!(
-        "COYOTE_VLA_HARDWARE target={} packets={} errors={}",
-        hardware_label, report.hardware_packets, report.hardware_errors
+        "COYOTE_VLA_HARDWARE target={} packets={} frames={} suppressed={} errors={}",
+        hardware_label,
+        report.hardware_packets,
+        report.hardware_frames,
+        report.hardware_suppressed,
+        report.hardware_errors
     );
     println!("COYOTE_VLA_CERTIFICATE {}", cert_path.display());
 
