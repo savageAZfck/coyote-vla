@@ -6,7 +6,7 @@ OUT_MOVIE ?= build/film/coyote_vla_4k60.mp4
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 
-.PHONY: build test fmt clippy verify prove px4-smoke check film package install clean
+.PHONY: build test fmt clippy verify prove px4-smoke px4-sitl-smoke check film package install clean
 
 build:
 	$(CARGO) build --release --bin coyote-vla --bin render-vla
@@ -28,6 +28,9 @@ prove: build
 
 px4-smoke: build
 	bash tests/px4_sitl_smoke.sh
+
+px4-sitl-smoke: build
+	bash tests/px4_sitl_smoke.sh --launch
 
 check:
 	$(CARGO) fmt --check

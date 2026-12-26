@@ -11,8 +11,14 @@
 //!   - sequence bytes are contiguous and sender ids are sysid 255 / compid 190
 //!   - the proof certificate/output reports 10,011 frames, 399 suppressed ticks
 //!
-//! Run with `make px4-smoke` or:
+//! Run in local UDP capture mode with `make px4-smoke` or:
 //!   cargo test --release --test px4_sitl_smoke -- --ignored --nocapture
+//!
+//! For real PX4 SITL launch mode run `make px4-sitl-smoke` (or
+//! `tests/px4_sitl_smoke.sh --launch`). The runner starts headless PX4 SITL
+//! and sets `PX4_SITL_UDP=127.0.0.1:14580`, so every frame validated here is
+//! forwarded to PX4. The runner then confirms PX4 parsed the GCS heartbeat
+//! and SET_ATTITUDE_TARGET frames.
 
 use std::fs::{self, File};
 use std::net::UdpSocket;

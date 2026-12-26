@@ -32,6 +32,7 @@ The security-relevant parts are:
 - Rejected or jammed ticks send held state with zero actuator deltas in `COYOTE-HW1`. In MAVLink mode they send no `SET_ATTITUDE_TARGET` actuator commands and keep only the periodic GCS heartbeat. The autopilot must hold its last setpoint or use its own offboard timeout and failsafe. The certificate counts suppressed squad ticks in `hardware_suppressed`. The frames are not signed by MAVLink 2 message signing.
 - UDP is unencrypted and unauthenticated. Send it only over a trusted local link or tunnel. Secure the serial device path.
 - A failed hardware write or send stops the run and marks the proof failed (`hardware_errors > 0`, exit code 1).
+- `make px4-smoke` uses `--demo-keys` only in a temporary root and sends to localhost; never use demo keys on real hardware. `make px4-sitl-smoke` launches a local PX4 SIH SITL process, forwards only the validated UDP frames to `127.0.0.1:14580`, and checks PX4's own `mavlink status` and `offboard_control_mode` topic. It is a smoke test, not a flight or arming test. Stop other local PX4 or GCS processes before running it on the default offboard ports.
 
 ## Jamming and fail-closed behavior
 

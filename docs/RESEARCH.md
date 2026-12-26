@@ -7,7 +7,7 @@ These sources describe limits or "impossible" claims in edge AI, VLA safety, rev
 - **Source:** DroneXL, "Palladyne AI Says SwarmOS Ran 300 Drones as One Team, in Simulation" (2026-11-30), https://dronexl.co/2026/11/30/palladyne-swarmos-300-drone-simulation
 - **Reported claim:** SwarmOS coordinated 300 simulated drones as one team with no central controller, handing off targets under electronic warfare jamming.
 - **Feature in this repo:** The 16-drone policy graph is tiled over 16-drone squads: the default run is 256 drones (16 squads), and the engine supports up to 65,520 nodes. `src/mesh.rs` injects deterministic jamming blackouts. Jammed frames are rejected without advancing replay state, and every rejected tick performs a bit-exact uncall rollback. Committed actuator frames go to real hardware over UDP or serial (`COYOTE-HW1`). The full run still records zero obstacle collisions and zero geofence breaches.
-- **Boundary:** The jamming schedule and swarm dynamics are deterministic models; the hardware output path is tested on a loopback UDP socket and a serial file write. A multi-aircraft RF field test requires your airframes and radio setup.
+- **Boundary:** The jamming schedule and swarm dynamics are deterministic models; the hardware output path is tested on a loopback UDP socket and a serial file write. The MAVLink v2 path is tested with a local UDP frame decoder and, when PX4 is installed, `make px4-sitl-smoke` launches headless PX4 SIH SITL, forwards the validated frames to its offboard port, and checks PX4's `GCS heartbeat valid` status and `offboard_control_mode` topic. A multi-aircraft RF field test requires your airframes and radio setup.
 
 ## 2. The VLA success-safety gap
 

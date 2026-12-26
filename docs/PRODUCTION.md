@@ -170,7 +170,7 @@ Sender identity is sysid `255` (GCS), compid `190` (`MAV_COMP_ID_MISSIONPLANNER`
 - **UDP:** one MAVLink frame per datagram. For a 16-drone proof, 1,024 ticks sent 10,011 frames (10,000 committed commands plus 11 heartbeats), suppressed 399 rejected/jammed ticks, with zero errors and zero hot-loop allocations.
 - **Serial:** back-to-back MAVLink frames in one byte stream. For a 16-drone proof, the stream was 510,231 bytes (11 heartbeat frames of 21 bytes plus 10,000 command frames of 51 bytes), suppressed 399 ticks, with zero errors. Rejected serial ticks write no actuator bytes.
 - **Loopback framing tests:** unit tests parse live UDP datagrams and serial bytes, verify CRCs and message fields, compare a heartbeat frame against the published MAVLink v2 reference bytes, and confirm that rejected/jammed ticks send only a due heartbeat and never send `SET_ATTITUDE_TARGET` frames.
-- **PX4 SITL smoke test:** `make px4-smoke` runs the real `coyote-vla prove` path with 16 drones and MAVLink UDP output to a local UDP endpoint. It decodes every datagram and requires 11 GCS heartbeats, 10,000 `SET_ATTITUDE_TARGET` frames, valid CRCs and sequence bytes, 625 commands per target system, and the proof record `frames=10011 suppressed=399 errors=0`. To forward each validated frame to a running PX4 SITL MAVLink port, set `PX4_SITL_UDP=127.0.0.1:14540` (or your PX4 SITL UDP endpoint).
+- **PX4 SITL smoke test:** `make px4-smoke` runs the real `coyote-vla prove` path with 16 drones and MAVLink UDP output to a local UDP endpoint. It decodes every datagram and requires 11 GCS heartbeats, 10,000 `SET_ATTITUDE_TARGET` frames, valid CRCs and sequence bytes, 625 commands per target system, and the proof record `frames=10011 suppressed=399 errors=0`. To forward each validated frame to a running PX4 SITL offboard MAVLink port, set `PX4_SITL_UDP=127.0.0.1:14580` (or your PX4 SITL offboard UDP endpoint). `make px4-sitl-smoke` (`--launch`) starts headless PX4 SIH SITL when installed, forwards the frames to `127.0.0.1:14580`, and checks PX4 for `GCS heartbeat valid` and `offboard_control_mode`; it exits with a clear error when PX4 is not installed.
 - **Failure policy:** a send or write error stops the run and fails the proof.
 
 ## Jamming model
@@ -214,6 +214,10 @@ The proof gate requires the self-test to pass and `safety_violations == 0`.
 
 ## PX4 SITL smoke test
 
+Two modes are available. Neither method requires a physical drone.
+
+### Local UDP capture mode (no PX4 required)
+
 ```sh
 make px4-smoke
 ```
@@ -223,10 +227,24 @@ This builds `coyote-vla`, runs `tests/px4_sitl_smoke.rs` with `--ignored`, and e
 If PX4 SITL is running, forward every validated frame to its MAVLink port:
 
 ```sh
-PX4_SITL_UDP=127.0.0.1:14540 make px4-smoke
+PX4_SITL_UDP=127.0.0.1:14580 make px4-smoke
 ```
 
-The smoke test checks coyote-vla's UDP frame stream. It does not arm or fly a vehicle in PX4 SITL. Configure PX4 Offboard/Guided mode and failsafes separately for a flight test.
+### PX4 SITL launch mode (real PX4 process)
+
+```sh
+make px4-sitl-smoke
+```
+
+This is `bash tests/px4_sitl_smoke.sh --launch`. It finds PX4 SITL from `PX4_SITL_BIN`, `PX4_DIR`, `~/PX4-Autopilot/build/px4_sitl_default/bin/px4`, `~/PX4-Autopilot/build/px4_sitl_sih/bin/px4`, or `px4` on `PATH`. If PX4 is not installed, the script exits with a clear error and build instructions before running the test.
+
+Launch mode starts PX4 headless with `PX4_SIM_MODEL=none` (SIH, no Gazebo) and `-d` (no interactive shell). It waits for PX4's offboard MAVLink instance on UDP 14580 (remote port 14540), runs the same frame-capture test with `PX4_SITL_UDP=127.0.0.1:14580` so every validated frame is forwarded to PX4, then checks PX4 directly:
+
+- `px4-mavlink status` must report `GCS heartbeat valid`, proving PX4 parsed the coyote-vla `HEARTBEAT` frames.
+- `px4-listener offboard_control_mode -n 1` must show `body_rate`, proving PX4 parsed the coyote-vla `SET_ATTITUDE_TARGET` frames.
+- The test stops PX4 and removes its temporary log on exit.
+
+Override `PX4_SITL_BIN` to use a specific build. The test does not arm or fly a vehicle in PX4 SITL; configure PX4 Offboard/Guided mode and failsafes separately for a flight test.
 
 ## Release workflow
 

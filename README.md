@@ -16,12 +16,13 @@ Requirements:
 - `ffmpeg` for `make film` (set `FFMPEG=/path/to/ffmpeg` if it is not on `PATH`).
 
 ```sh
-make build      # release binaries
-make test       # unit tests
-make prove      # full hardware proof: 256 drones, jamming, safety, rollback
-make px4-smoke  # PX4 SITL UDP smoke test: decode MAVLink heartbeat + commands
-make verify     # re-verify the existing witness artifacts
-make check      # format, clippy, unit tests, and full proof
+make build           # release binaries
+make test            # unit tests
+make prove           # full hardware proof: 256 drones, jamming, safety, rollback
+make px4-smoke       # PX4 SITL UDP capture smoke test: decode MAVLink frames
+make px4-sitl-smoke  # launch PX4 SITL and confirm heartbeat + commands reach it
+make verify          # re-verify the existing witness artifacts
+make check           # format, clippy, unit tests, and full proof
 make film       # render the 36-second 4K60 film
 make package    # build a checksummed release tarball under dist/
 make install    # install binaries under ~/.local and data under ~/.local/share/coyote-vla
@@ -82,7 +83,7 @@ Supporting files:
 
 - `src/ane_hwx_runner.rs` - compiles `cy/vla_policy.cy` to `build/hwx/policy_ane.macho`, binds wired IOSurface buffers, loads one retained `_ANERequest`, runs the NPU pass, and cross-checks the exact integer CPU evaluator.
 - `tests/prove_vla_swarm.sh` - fail-closed end-to-end gate for `make prove`.
-- `tests/px4_sitl_smoke.sh` and `tests/px4_sitl_smoke.rs` - PX4 SITL UDP smoke test. It binds a local UDP endpoint, runs `coyote-vla prove` with MAVLink output, and decodes every heartbeat and `SET_ATTITUDE_TARGET` frame. Set `PX4_SITL_UDP=127.0.0.1:14540` to forward each validated frame to a running PX4 SITL MAVLink port.
+- `tests/px4_sitl_smoke.sh` and `tests/px4_sitl_smoke.rs` - PX4 SITL UDP smoke test. Default mode binds a local UDP endpoint, runs `coyote-vla prove` with MAVLink output, and decodes every heartbeat and `SET_ATTITUDE_TARGET` frame. `make px4-sitl-smoke` (`--launch`) finds a PX4 SITL binary, starts headless PX4 SIH, forwards each validated frame to its offboard port, and confirms through PX4 that `GCS heartbeat valid` and `offboard_control_mode` were reached. It exits with a clear error when PX4 is not installed.
 - `scripts/package.sh` - checksummed release tarball.
 - `film/render_vla.rs`, `film/audio_vla.rs`, `film/fonts/*.bin.gz` - pure-Rust 4K60 film pipeline. It reads trace v2 and shows lane 1 of the 16-squad formation as the live view.
 - `vendor/coyote`, `vendor/mil_spec`, `third_party/coyote-apple`, `third_party/csp` - vendored upstream crate snapshots and licenses.
@@ -115,6 +116,7 @@ Measured on an Apple M4 MacBook Air (16 GB, arm64) with the release build on 202
 | Node key source | `make prove` uses a temporary external seed (`key_mode: external`); plain CLI runs use OS-random keys; demo keys need `--demo-keys` |
 | Hardware output | COYOTE-HW1: 256-drone UDP proof sent 16,384 packets, 0 errors, 0 hot-loop allocations; serial proof wrote 548,864 bytes. MAVLink v2: 16-drone UDP and serial proofs sent 10,011 frames each (10,000 committed commands plus 11 heartbeats), suppressed 399 rejected/jammed ticks, 0 errors, 0 hot-loop allocations; loopback tests verify that rejected ticks send no actuator commands |
 | PX4 SITL smoke test | `make px4-smoke` decoded 11 heartbeats and 10,000 `SET_ATTITUDE_TARGET` frames over UDP, with valid CRCs, contiguous sequence bytes, and 625 commands per target system |
+| PX4 SITL launch mode | `make px4-sitl-smoke` starts headless PX4 SIH when PX4 SITL is installed, forwards validated frames to UDP 14580, and checks `GCS heartbeat valid` and `offboard_control_mode`. The missing-PX4 error path was checked on this host; real PX4 is not installed here, so the launch path was not run against real PX4 |
 | Certificate | `witness/vla_certificate.json`, schema `coyote-vla-certificate-v2`, `frame_version: 2`, verdict `pass` |
 | Offline verifier | accepts the witness set and rejects tampered copies |
 
