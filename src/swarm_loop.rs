@@ -1,8 +1,11 @@
-//! swarm_loop.rs — zero-allocation 16-drone reversible control loop.
+//! swarm_loop.rs — zero-allocation reversible swarm control loop.
 //!
-//! Fixed-capacity ring buffer, deterministic 1,024-tick flight, 372 injected
-//! spoofed/replayed/malformed/Yao-garbled VR/radio frames, per-phase
-//! nanosecond timings, and a SHA-256 hash-chained flight ledger.
+//! The 96-in / 64-out ANE policy graph is tiled over 16-drone squads.
+//! With the default configuration (256 drones = 16 squads) or any validated
+//! size up to 65,520 drones, every squad runs the same bit-exact policy in its
+//! own vertical lane, for 1,024 ticks, with jamming windows, signed VR/radio
+//! frames, fail-closed rollback, a geofence, a real hardware output link, and
+//! a SHA-256 hash-chained flight ledger.
 
 use std::fmt::Write as FmtWrite;
 use std::io::{BufWriter, Write as IoWrite};
@@ -15,44 +18,17 @@ use sha2::{Digest, Sha256};
 
 use crate::alloc_count::{ALLOC_COUNT, COUNTING};
 use crate::ane_hwx_runner::{ParityResult, VlaPolicy};
+use crate::config::{RunConfig, DEFAULT_TICKS, SQUAD_SIZE};
+use crate::formation;
+use crate::geofence::Geofence;
+use crate::hardware::HardwareLink;
+use crate::mesh::MeshModel;
+use crate::safety::SafetyMonitor;
 use crate::vr_operator::{RejectReason, Verdict, VrOperator, FRAME_LEN, KIND_OPERATOR, KIND_RADIO};
 
-pub const TICKS: usize = 1024;
-pub const DRONES: usize = 16;
-pub const STATE_WORDS: usize = DRONES * 4;
+pub const TICKS: usize = DEFAULT_TICKS;
 const RING_CAP: usize = 64;
 const ATTACKS: usize = 372;
-const RECORD_SIZE: usize = 520;
-
-#[derive(Clone, Copy)]
-struct Obstacle {
-    x: i64,
-    y: i64,
-    r: i64,
-}
-
-const OBSTACLES: [Obstacle; 4] = [
-    Obstacle {
-        x: -650,
-        y: 0,
-        r: 140,
-    },
-    Obstacle {
-        x: -150,
-        y: 0,
-        r: 140,
-    },
-    Obstacle {
-        x: 350,
-        y: 0,
-        r: 140,
-    },
-    Obstacle {
-        x: 800,
-        y: 0,
-        r: 110,
-    },
-];
 const OBST_INFLUENCE: i64 = 200;
 const OBST_PSHIFT: i64 = 7;
 const OBST_CSHIFT: i64 = 6;
@@ -64,24 +40,17 @@ const DRONE_RADIUS: i64 = 64;
 pub struct ScheduledFrame {
     pub bytes: [u8; FRAME_LEN],
     pub len: usize,
+    pub jammed: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct TraceTick {
     pub status: u8,
     pub kind: u8,
     pub intent: u8,
-    pub state: [i32; STATE_WORDS],
-    pub deltas: [i32; 64],
+    pub state: Vec<i32>,
+    pub deltas: Vec<i32>,
 }
-
-const ZERO_TRACE: TraceTick = TraceTick {
-    status: 0,
-    kind: 0,
-    intent: 0,
-    state: [0i32; STATE_WORDS],
-    deltas: [0i32; 64],
-};
 
 #[derive(Clone, Copy)]
 pub struct LedgerEntry {
@@ -105,6 +74,8 @@ const ZERO_LEDGER: LedgerEntry = LedgerEntry {
 };
 
 pub struct SwarmReport {
+    pub drones: usize,
+    pub squads: usize,
     pub ticks_run: usize,
     pub hot_loop_allocs: u64,
     pub live_ane_cpu_max_diff: f32,
@@ -126,10 +97,18 @@ pub struct SwarmReport {
     pub rejected_replayed: u64,
     pub rejected_malformed: u64,
     pub rejected_yao: u64,
+    pub rejected_jammed: u64,
     pub rollbacks: u64,
     pub xor_diff: i64,
     pub obstacle_collisions: u64,
     pub min_obstacle_margin2: i64,
+    pub geofence_breaches: u64,
+    pub min_geofence_margin: i64,
+    pub safety_checks: u64,
+    pub safety_violations: u64,
+    pub safety_selftest: bool,
+    pub hardware_packets: u64,
+    pub hardware_errors: u64,
     pub intent_overrides: u64,
     pub actuator_abs_sum: u64,
     pub ledger_entries: usize,
@@ -145,164 +124,169 @@ fn ashr8(x: i64) -> i64 {
     x >> 8
 }
 
+/// Build the 96-lane policy input for one 16-drone squad.
+/// The local lane is measured relative to the squad lane offset, so every
+/// squad sees the same exact-integer feature pattern as the proven 16-drone
+/// course.
 #[inline]
-fn slot_qx(d: usize) -> i64 {
-    (((d % 4) as i64) * 2 - 3) * 256
-}
-
-#[inline]
-fn slot_qy(d: usize) -> i64 {
-    (((d / 4) as i64) * 2 - 3) * 384
-}
-
-#[inline]
-fn center_x(tick: u32) -> i64 {
-    -800 + ((tick as i64) * 1600) / 1023
-}
-
-fn initial_state() -> [i64; STATE_WORDS] {
-    let mut st = [0i64; STATE_WORDS];
-    for d in 0..DRONES {
-        st[d] = -800 + slot_qx(d);
-        st[DRONES + d] = slot_qy(d);
-    }
-    st
-}
-
-#[inline]
-fn compute_force(
-    state: &[i64; STATE_WORDS],
-    sx: i64,
-    sy: i64,
-    tick: u32,
-    deltas: &[i32; 64],
-    d: usize,
-) -> (i64, i64) {
-    let x = state[d];
-    let y = state[DRONES + d];
-    let target_x = center_x(tick) + slot_qx(d);
-    let spring_x = target_x / 3;
-    let spring_y = slot_qy(d) / 3;
-    let mut fx = x
-        .wrapping_shl(4)
-        .wrapping_sub(sx)
-        .wrapping_sub(SLOT_K.wrapping_mul(x.wrapping_sub(spring_x)));
-    let mut fy = y
-        .wrapping_shl(4)
-        .wrapping_sub(sy)
-        .wrapping_sub(SLOT_K.wrapping_mul(y.wrapping_sub(spring_y)));
-    for o in &OBSTACLES {
-        let dx = x - o.x;
-        let dy = y - o.y;
-        let d2 = dx * dx + dy * dy;
-        let r = o.r + OBST_INFLUENCE;
-        let r2 = r * r;
-        if d2 < r2 {
-            let push = (r2 - d2) >> OBST_PSHIFT;
-            fx += (dx * push) >> OBST_CSHIFT;
-            fy += (dy * push) >> OBST_CSHIFT;
-        }
-    }
-    // Policy deltas: thrust(0), roll(1), pitch(2), yaw(3) per drone.
-    // Roll/pitch are applied once in the velocity update, not in the force.
-    let _ = (deltas[4 * d], deltas[4 * d + 3]);
-    (fx, fy)
-}
-
-#[inline]
-fn step_forward(state: &mut [i64; STATE_WORDS], tick: u32, deltas: &[i32; 64]) {
-    let mut sx = 0i64;
-    let mut sy = 0i64;
-    for d in 0..DRONES {
-        sx = sx.wrapping_add(state[d]);
-        sy = sy.wrapping_add(state[DRONES + d]);
-    }
-    for d in 0..DRONES {
-        let (fx, fy) = compute_force(state, sx, sy, tick, deltas, d);
-        state[2 * DRONES + d] = state[2 * DRONES + d]
-            .wrapping_add(ashr8(fx))
-            .wrapping_add((deltas[4 * d + 1] as i64) >> POLICY_SHIFT);
-        state[3 * DRONES + d] = state[3 * DRONES + d]
-            .wrapping_add(ashr8(fy))
-            .wrapping_add((deltas[4 * d + 2] as i64) >> POLICY_SHIFT);
-    }
-    for d in 0..DRONES {
-        state[d] = state[d].wrapping_add(state[2 * DRONES + d]);
-        state[DRONES + d] = state[DRONES + d].wrapping_add(state[3 * DRONES + d]);
-    }
-}
-
-#[inline]
-fn step_inverse(state: &mut [i64; STATE_WORDS], tick: u32, deltas: &[i32; 64]) {
-    for d in 0..DRONES {
-        state[d] = state[d].wrapping_sub(state[2 * DRONES + d]);
-        state[DRONES + d] = state[DRONES + d].wrapping_sub(state[3 * DRONES + d]);
-    }
-    let mut sx = 0i64;
-    let mut sy = 0i64;
-    for d in 0..DRONES {
-        sx = sx.wrapping_add(state[d]);
-        sy = sy.wrapping_add(state[DRONES + d]);
-    }
-    for d in 0..DRONES {
-        let (fx, fy) = compute_force(state, sx, sy, tick, deltas, d);
-        state[2 * DRONES + d] = state[2 * DRONES + d]
-            .wrapping_sub(ashr8(fx))
-            .wrapping_sub((deltas[4 * d + 1] as i64) >> POLICY_SHIFT);
-        state[3 * DRONES + d] = state[3 * DRONES + d]
-            .wrapping_sub(ashr8(fy))
-            .wrapping_sub((deltas[4 * d + 2] as i64) >> POLICY_SHIFT);
-    }
-}
-
-#[inline]
-fn build_features(tick: usize, state: &[i64; STATE_WORDS], intent: u8, feat: &mut [i32; 96]) {
-    // Fused 64x64 depth / optical-flow patch summary -> 64 integer lanes.
+fn build_squad_features(
+    tick: usize,
+    squad: usize,
+    drones: usize,
+    state: &[i64],
+    intent: u8,
+    feat: &mut [i32; 96],
+) {
     for k in 0..64usize {
         let depth = ((tick as i32 * 3 + k as i32 * 5 + ((k as i32) >> 3) * 7) % 9) - 4;
         let flow = ((tick as i32 * 7 + k as i32 * 3 + 2) % 9) - 4;
         feat[k] = (depth + flow) / 2;
     }
-    // 16-drone kinematic state summary -> one lane per drone.
-    for d in 0..DRONES {
-        let v = ((state[d] >> 9)
-            ^ (state[DRONES + d] >> 9)
-            ^ (state[2 * DRONES + d] >> 7)
-            ^ (state[3 * DRONES + d] >> 7)) as i32;
-        feat[64 + d] = (v & 7) - 4;
+    let lane_y = formation::lane_offset_y(squad);
+    let base = squad * SQUAD_SIZE;
+    for local in 0..SQUAD_SIZE {
+        let g = base + local;
+        let y_local = state[drones + g] - lane_y;
+        let v = ((state[g] >> 9)
+            ^ (y_local >> 9)
+            ^ (state[2 * drones + g] >> 7)
+            ^ (state[3 * drones + g] >> 7)) as i32;
+        feat[64 + local] = (v & 7) - 4;
     }
-    // Operator intent token -> one-hot 16 lanes.
     for i in 0..16usize {
         feat[80 + i] = 0;
     }
     feat[80 + (intent as usize & 15)] = 1;
 }
 
+/// Add or subtract one tick's velocity update for every squad.
+fn apply_velocity_update(
+    state: &mut [i64],
+    drones: usize,
+    squads: usize,
+    tick: u32,
+    deltas: &[i32],
+    forward: bool,
+) {
+    let center = formation::center_x(tick, TICKS);
+    for s in 0..squads {
+        let lane_y = formation::lane_offset_y(s);
+        let base = s * SQUAD_SIZE;
+        let mut sx = 0i64;
+        let mut sy = 0i64;
+        for local in 0..SQUAD_SIZE {
+            let g = base + local;
+            sx = sx.wrapping_add(state[g]);
+            sy = sy.wrapping_add(state[drones + g].wrapping_sub(lane_y));
+        }
+        for local in 0..SQUAD_SIZE {
+            let g = base + local;
+            let x = state[g];
+            let y_local = state[drones + g].wrapping_sub(lane_y);
+            let target_x = center + formation::slot_qx(local);
+            let spring_x = target_x / 3;
+            let spring_y = formation::slot_qy(local) / 3;
+            let mut fx = x
+                .wrapping_shl(4)
+                .wrapping_sub(sx)
+                .wrapping_sub(SLOT_K.wrapping_mul(x.wrapping_sub(spring_x)));
+            let mut fy = y_local
+                .wrapping_shl(4)
+                .wrapping_sub(sy)
+                .wrapping_sub(SLOT_K.wrapping_mul(y_local.wrapping_sub(spring_y)));
+            for o in &formation::BASE_OBSTACLES {
+                let dx = x - o.0;
+                let dy = y_local - o.1;
+                let d2 = dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy));
+                let r = o.2 + OBST_INFLUENCE;
+                let r2 = r * r;
+                if d2 < r2 {
+                    let push = (r2 - d2) >> OBST_PSHIFT;
+                    fx = fx.wrapping_add((dx.wrapping_mul(push)) >> OBST_CSHIFT);
+                    fy = fy.wrapping_add((dy.wrapping_mul(push)) >> OBST_CSHIFT);
+                }
+            }
+            let roll = (deltas[4 * g + 1] as i64) >> POLICY_SHIFT;
+            let pitch = (deltas[4 * g + 2] as i64) >> POLICY_SHIFT;
+            let dvx = ashr8(fx).wrapping_add(roll);
+            let dvy = ashr8(fy).wrapping_add(pitch);
+            if forward {
+                state[2 * drones + g] = state[2 * drones + g].wrapping_add(dvx);
+                state[3 * drones + g] = state[3 * drones + g].wrapping_add(dvy);
+            } else {
+                state[2 * drones + g] = state[2 * drones + g].wrapping_sub(dvx);
+                state[3 * drones + g] = state[3 * drones + g].wrapping_sub(dvy);
+            }
+        }
+    }
+}
+
+#[inline]
+fn step_forward(state: &mut [i64], drones: usize, squads: usize, tick: u32, deltas: &[i32]) {
+    apply_velocity_update(state, drones, squads, tick, deltas, true);
+    for d in 0..drones {
+        state[d] = state[d].wrapping_add(state[2 * drones + d]);
+        state[drones + d] = state[drones + d].wrapping_add(state[3 * drones + d]);
+    }
+}
+
+#[inline]
+fn step_inverse(state: &mut [i64], drones: usize, squads: usize, tick: u32, deltas: &[i32]) {
+    for d in 0..drones {
+        state[d] = state[d].wrapping_sub(state[2 * drones + d]);
+        state[drones + d] = state[drones + d].wrapping_sub(state[3 * drones + d]);
+    }
+    apply_velocity_update(state, drones, squads, tick, deltas, false);
+}
+
 pub struct SwarmLoop {
     pub policy: VlaPolicy,
     pub vr: VrOperator,
-    state: [i64; STATE_WORDS],
+    pub drones: usize,
+    pub squads: usize,
+    state: Vec<i64>,
+    pre_state: Vec<i64>,
     intent: u8,
-    ring: [[u8; FRAME_LEN]; RING_CAP],
-    ring_lens: [usize; RING_CAP],
+    hardware: Option<HardwareLink>,
+    ring: Vec<ScheduledFrame>,
     ring_head: usize,
     ring_tail: usize,
     ring_len: usize,
+    safety: SafetyMonitor,
+    geofence: Geofence,
 }
 
 impl SwarmLoop {
-    pub fn new(policy: VlaPolicy, vr: VrOperator) -> Self {
+    pub fn new(policy: VlaPolicy, vr: VrOperator, drones: usize) -> Self {
+        let squads = drones / SQUAD_SIZE;
         SwarmLoop {
             policy,
             vr,
-            state: initial_state(),
+            drones,
+            squads,
+            state: formation::initial_state(drones, squads),
+            pre_state: vec![0i64; drones * 4],
             intent: 0,
-            ring: [[0u8; FRAME_LEN]; RING_CAP],
-            ring_lens: [0usize; RING_CAP],
+            hardware: None,
+            ring: vec![
+                ScheduledFrame {
+                    bytes: [0u8; FRAME_LEN],
+                    len: FRAME_LEN,
+                    jammed: false,
+                };
+                RING_CAP
+            ],
             ring_head: 0,
             ring_tail: 0,
             ring_len: 0,
+            safety: SafetyMonitor::new(),
+            geofence: Geofence::for_swarm(squads),
         }
+    }
+
+    pub fn with_hardware(mut self, hardware: Option<HardwareLink>) -> Self {
+        self.hardware = hardware;
+        self
     }
 
     #[inline]
@@ -310,14 +294,13 @@ impl SwarmLoop {
         &mut self,
         schedule: &[ScheduledFrame],
         next_sched: &mut usize,
-        out: &mut [u8; FRAME_LEN],
-    ) -> usize {
+        out: &mut ScheduledFrame,
+    ) {
         if self.ring_len == 0 {
             let batch = (TICKS - *next_sched).min(RING_CAP);
             for _ in 0..batch {
                 let tail = self.ring_tail;
-                self.ring[tail] = schedule[*next_sched].bytes;
-                self.ring_lens[tail] = schedule[*next_sched].len;
+                self.ring[tail] = schedule[*next_sched];
                 self.ring_tail = (tail + 1) % RING_CAP;
                 self.ring_len += 1;
                 *next_sched += 1;
@@ -325,20 +308,31 @@ impl SwarmLoop {
         }
         let head = self.ring_head;
         *out = self.ring[head];
-        let len = self.ring_lens[head];
         self.ring_head = (head + 1) % RING_CAP;
         self.ring_len -= 1;
-        len
     }
 
     pub fn run_hot_loop(&mut self, schedule: &[ScheduledFrame]) -> SwarmReport {
-        let mut trace = vec![ZERO_TRACE; TICKS];
+        let state_words = self.drones * 4;
+        let delta_words = self.drones * 4;
+        let mut trace: Vec<TraceTick> = (0..TICKS)
+            .map(|_| TraceTick {
+                status: 0,
+                kind: 0,
+                intent: 0,
+                state: vec![0i32; state_words],
+                deltas: vec![0i32; delta_words],
+            })
+            .collect();
         let mut ledger = vec![ZERO_LEDGER; TICKS];
         let mut total_ns = vec![0u64; TICKS];
         let mut sensor_ns = vec![0u64; TICKS];
         let mut ane_ns = vec![0u64; TICKS];
         let mut vr_ns = vec![0u64; TICKS];
         let mut act_ns = vec![0u64; TICKS];
+        let mut deltas = vec![0i32; delta_words];
+        let mut squad_deltas = [0i32; 64];
+        let mut feat = [0i32; 96];
 
         let mut prev_hash = [0u8; 32];
         let mut next_sched = 0usize;
@@ -346,6 +340,8 @@ impl SwarmLoop {
         let mut live_max = 0f32;
         let mut obstacle_collisions = 0u64;
         let mut min_margin2 = i64::MAX;
+        let mut geofence_breaches = 0u64;
+        let mut min_geofence_margin = i64::MAX;
         let mut accepted_radio = 0u64;
         let mut accepted_operator = 0u64;
         let mut rejected = 0u64;
@@ -353,9 +349,12 @@ impl SwarmLoop {
         let mut rejected_replayed = 0u64;
         let mut rejected_malformed = 0u64;
         let mut rejected_yao = 0u64;
+        let mut rejected_jammed = 0u64;
         let mut rollbacks = 0u64;
         let mut intent_overrides = 0u64;
         let mut actuator_abs_sum = 0u64;
+        let mut hardware_packets = 0u64;
+        let mut hardware_errors = 0u64;
         let mut ticks_run = 0usize;
         let mut error_code = 0u32;
 
@@ -364,126 +363,207 @@ impl SwarmLoop {
         for tick in 0..TICKS {
             let t_tick = Instant::now();
 
-            // ── sensor_ingest ──────────────────────────────────────────
+            // sensor_ingest
             let t_sensor = Instant::now();
-            let mut frame = [0u8; FRAME_LEN];
-            let flen = self.pop_frame(schedule, &mut next_sched, &mut frame);
-            let mut feat = [0i32; 96];
-            build_features(tick, &self.state, self.intent, &mut feat);
+            let mut frame = ScheduledFrame {
+                bytes: [0u8; FRAME_LEN],
+                len: FRAME_LEN,
+                jammed: false,
+            };
+            self.pop_frame(schedule, &mut next_sched, &mut frame);
             let sensor_dt = t_sensor.elapsed().as_nanos() as u64;
 
-            // ── ane_hwx_eval ───────────────────────────────────────────
+            // ane_hwx_eval: one tiled policy pass per 16-drone squad
             let t_ane = Instant::now();
-            let mut deltas = [0i32; 64];
-            match self.policy.infer_ane_and_cpu(&feat, &mut deltas) {
-                Ok(d) => {
-                    if d > live_max {
-                        live_max = d;
+            let mut inference_failed = false;
+            for squad in 0..self.squads {
+                build_squad_features(
+                    tick,
+                    squad,
+                    self.drones,
+                    &self.state,
+                    self.intent,
+                    &mut feat,
+                );
+                match self.policy.infer_ane_and_cpu(&feat, &mut squad_deltas) {
+                    Ok(d) => {
+                        if d > live_max {
+                            live_max = d;
+                        }
+                    }
+                    Err(_) => {
+                        error_code = 1;
+                        inference_failed = true;
+                        break;
                     }
                 }
-                Err(_) => {
-                    error_code = 1;
-                    break;
-                }
+                let off = 4 * squad * SQUAD_SIZE;
+                deltas[off..off + 64].copy_from_slice(&squad_deltas);
             }
             let ane_dt = t_ane.elapsed().as_nanos() as u64;
+            if inference_failed {
+                break;
+            }
 
-            // ── vr_verify_rollback ─────────────────────────────────────
+            // vr_verify_rollback
             let t_vr = Instant::now();
-            let verdict = self.vr.verify(&frame, flen, tick as u32);
             let mut accepted = false;
             let status: u8;
             let mut kind = 0u8;
-            match verdict {
-                Verdict::Accepted {
-                    kind: k,
-                    intent: it,
-                } => {
-                    accepted = true;
-                    kind = k;
-                    if k == KIND_OPERATOR {
-                        status = 1;
-                        accepted_operator += 1;
-                        let ni = it & 15;
-                        if ni != self.intent {
-                            self.intent = ni;
-                            intent_overrides += 1;
+            if frame.jammed {
+                rejected += 1;
+                rejected_jammed += 1;
+                status = RejectReason::Jammed.code();
+            } else {
+                match self.vr.verify(&frame.bytes, frame.len, tick as u32) {
+                    Verdict::Accepted {
+                        kind: k,
+                        intent: it,
+                    } => {
+                        accepted = true;
+                        kind = k;
+                        if k == KIND_OPERATOR {
+                            status = 1;
+                            accepted_operator += 1;
+                            let ni = it & 15;
+                            if ni != self.intent {
+                                self.intent = ni;
+                                intent_overrides += 1;
+                            }
+                        } else {
+                            status = 0;
+                            accepted_radio += 1;
                         }
-                    } else {
-                        status = 0;
-                        accepted_radio += 1;
                     }
-                }
-                Verdict::Rejected { reason } => {
-                    rejected += 1;
-                    status = reason.code();
-                    match reason {
-                        RejectReason::Spoofed => rejected_spoofed += 1,
-                        RejectReason::Replayed => rejected_replayed += 1,
-                        RejectReason::Malformed => rejected_malformed += 1,
-                        RejectReason::YaoGarbled => rejected_yao += 1,
+                    Verdict::Rejected { reason } => {
+                        rejected += 1;
+                        status = reason.code();
+                        match reason {
+                            RejectReason::Spoofed => rejected_spoofed += 1,
+                            RejectReason::Replayed => rejected_replayed += 1,
+                            RejectReason::Malformed => rejected_malformed += 1,
+                            RejectReason::YaoGarbled => rejected_yao += 1,
+                            RejectReason::Jammed => rejected_jammed += 1,
+                        }
                     }
                 }
             }
-            let mut act_deltas = deltas;
-            if !accepted {
+            let action_ok = self.safety.review(&deltas);
+            let committed = accepted && action_ok;
+            if !committed {
                 // Tentative update followed by bit-exact uncall rollback.
-                let pre = self.state;
-                step_forward(&mut self.state, tick as u32, &deltas);
-                step_inverse(&mut self.state, tick as u32, &deltas);
+                self.pre_state.copy_from_slice(&self.state);
+                step_forward(
+                    &mut self.state,
+                    self.drones,
+                    self.squads,
+                    tick as u32,
+                    &deltas,
+                );
+                step_inverse(
+                    &mut self.state,
+                    self.drones,
+                    self.squads,
+                    tick as u32,
+                    &deltas,
+                );
                 let mut x = 0i64;
-                for k in 0..STATE_WORDS {
-                    x |= self.state[k] ^ pre[k];
+                for k in 0..state_words {
+                    x |= self.state[k] ^ self.pre_state[k];
                 }
                 xor_acc |= x;
                 rollbacks += 1;
-                act_deltas = [0i32; 64];
             } else {
-                step_forward(&mut self.state, tick as u32, &deltas);
+                step_forward(
+                    &mut self.state,
+                    self.drones,
+                    self.squads,
+                    tick as u32,
+                    &deltas,
+                );
+                for j in 0..delta_words {
+                    actuator_abs_sum =
+                        actuator_abs_sum.wrapping_add(deltas[j].unsigned_abs() as u64);
+                }
             }
-            // Obstacle clearance audit on the live state.
-            for d in 0..DRONES {
-                let x = self.state[d];
-                let y = self.state[DRONES + d];
-                for o in &OBSTACLES {
-                    let dx = x - o.x;
-                    let dy = y - o.y;
-                    let rr = o.r + DRONE_RADIUS;
-                    let margin2 = dx * dx + dy * dy - rr * rr;
-                    if margin2 < 0 {
-                        obstacle_collisions += 1;
+
+            // Obstacle clearance and geofence audit on the live state.
+            for s in 0..self.squads {
+                let lane_y = formation::lane_offset_y(s);
+                let base = s * SQUAD_SIZE;
+                for local in 0..SQUAD_SIZE {
+                    let g = base + local;
+                    let x = self.state[g];
+                    let y = self.state[self.drones + g];
+                    let y_local = y.wrapping_sub(lane_y);
+                    if !self.geofence.contains(x, y) {
+                        geofence_breaches += 1;
                     }
-                    if margin2 < min_margin2 {
-                        min_margin2 = margin2;
+                    let gm = self.geofence.margin(x, y);
+                    if gm < min_geofence_margin {
+                        min_geofence_margin = gm;
+                    }
+                    for o in &formation::BASE_OBSTACLES {
+                        let dx = x - o.0;
+                        let dy = y_local - o.1;
+                        let rr = o.2 + DRONE_RADIUS;
+                        let margin2 = dx * dx + dy * dy - rr * rr;
+                        if margin2 < 0 {
+                            obstacle_collisions += 1;
+                        }
+                        if margin2 < min_margin2 {
+                            min_margin2 = margin2;
+                        }
                     }
                 }
             }
             let vr_dt = t_vr.elapsed().as_nanos() as u64;
 
-            // ── actuator_outflow + hash-chained witness entry ──────────
+            // Real hardware output link: one frame per squad per tick.
+            if let Some(hw) = self.hardware.as_mut() {
+                let state = &self.state;
+                for squad in 0..self.squads {
+                    match hw.emit_squad(
+                        tick as u32,
+                        status,
+                        self.squads,
+                        squad,
+                        state,
+                        self.drones,
+                        &deltas,
+                        committed,
+                    ) {
+                        Ok(()) => hardware_packets += 1,
+                        Err(_) => {
+                            hardware_errors += 1;
+                            error_code = 2;
+                            break;
+                        }
+                    }
+                }
+                if hardware_errors > 0 {
+                    break;
+                }
+            }
+
+            // actuator_outflow + hash-chained witness entry
             let t_act = Instant::now();
-            for j in 0..64usize {
-                actuator_abs_sum =
-                    actuator_abs_sum.wrapping_add(act_deltas[j].unsigned_abs() as u64);
+            {
+                let tr = &mut trace[tick];
+                tr.status = status;
+                tr.kind = kind;
+                tr.intent = self.intent;
+                for k in 0..state_words {
+                    tr.state[k] = self.state[k] as i32;
+                }
+                tr.deltas.copy_from_slice(&deltas);
             }
-            let mut tr = TraceTick {
-                status,
-                kind,
-                intent: self.intent,
-                state: [0i32; STATE_WORDS],
-                deltas: [0i32; 64],
-            };
-            for k in 0..STATE_WORDS {
-                tr.state[k] = self.state[k] as i32;
-            }
-            tr.deltas = deltas;
-            trace[tick] = tr;
 
             let mut hsd = Sha256::new();
-            for k in 0..STATE_WORDS {
+            for k in 0..state_words {
                 hsd.update(self.state[k].to_le_bytes());
             }
-            for j in 0..64usize {
+            for j in 0..delta_words {
                 hsd.update(deltas[j].to_le_bytes());
             }
             let mut state_digest = [0u8; 32];
@@ -528,12 +608,15 @@ impl SwarmLoop {
             if e.prev != chain_prev {
                 ledger_verified = false;
             }
-            let tr = trace[i];
+            let tr = &trace[i];
+            if (tr.status, tr.kind, tr.intent) != (e.status, e.kind, e.intent) {
+                ledger_verified = false;
+            }
             let mut hsd = Sha256::new();
-            for k in 0..STATE_WORDS {
+            for k in 0..state_words {
                 hsd.update((tr.state[k] as i64).to_le_bytes());
             }
-            for j in 0..64usize {
+            for j in 0..delta_words {
                 hsd.update(tr.deltas[j].to_le_bytes());
             }
             let mut sd = [0u8; 32];
@@ -588,6 +671,8 @@ impl SwarmLoop {
         let act_p99 = pct(&mut act_ns, 99);
 
         SwarmReport {
+            drones: self.drones,
+            squads: self.squads,
             ticks_run,
             hot_loop_allocs,
             live_ane_cpu_max_diff: live_max,
@@ -609,10 +694,18 @@ impl SwarmLoop {
             rejected_replayed,
             rejected_malformed,
             rejected_yao,
+            rejected_jammed,
             rollbacks,
             xor_diff: xor_acc,
             obstacle_collisions,
             min_obstacle_margin2: min_margin2,
+            geofence_breaches,
+            min_geofence_margin,
+            safety_checks: self.safety.checks,
+            safety_violations: self.safety.violations,
+            safety_selftest: self.safety.selftest,
+            hardware_packets,
+            hardware_errors,
             intent_overrides,
             actuator_abs_sum,
             ledger_entries: ticks_run,
@@ -639,12 +732,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex_bytes(&h.finalize())
 }
 
-fn build_schedule(vr: &VrOperator) -> Vec<ScheduledFrame> {
+fn build_schedule(vr: &VrOperator, drones: usize, squads: usize) -> Vec<ScheduledFrame> {
     let zero = ScheduledFrame {
         bytes: [0u8; FRAME_LEN],
         len: FRAME_LEN,
+        jammed: false,
     };
     let mut schedule = vec![zero; TICKS];
+    let mut attack_mask = vec![false; TICKS];
+    let mut attack_ticks = vec![0usize; ATTACKS];
+    for (k, slot) in attack_ticks.iter_mut().enumerate() {
+        *slot = 16 + (k * (TICKS - 32)) / ATTACKS;
+        attack_mask[*slot] = true;
+    }
+    let mesh = MeshModel::new(squads);
     for t in 0..TICKS {
         let kind = if t % 3 == 0 {
             KIND_RADIO
@@ -652,12 +753,16 @@ fn build_schedule(vr: &VrOperator) -> Vec<ScheduledFrame> {
             KIND_OPERATOR
         };
         let intent = ((t / 64) % 16) as u8;
-        schedule[t].bytes = vr.build_packet(0, kind, intent, t as u32, false);
-        schedule[t].len = FRAME_LEN;
-    }
-    let mut attack_ticks = vec![0usize; ATTACKS];
-    for (k, slot) in attack_ticks.iter_mut().enumerate() {
-        *slot = 16 + (k * 992) / ATTACKS;
+        let mut jammed = false;
+        if !attack_mask[t] && mesh.jammed_squad(t).is_some() {
+            jammed = true;
+        }
+        let node = (t * 17) % drones;
+        schedule[t] = ScheduledFrame {
+            bytes: vr.build_packet(node, kind, intent, t as u32, false),
+            len: FRAME_LEN,
+            jammed,
+        };
     }
     for (k, &t) in attack_ticks.iter().enumerate() {
         let atype = (k % 4) as u8;
@@ -688,34 +793,41 @@ fn build_schedule(vr: &VrOperator) -> Vec<ScheduledFrame> {
             3 => { /* built with corrupt_yao: signature valid, gate fails */ }
             _ => {}
         }
-        schedule[t] = ScheduledFrame { bytes: p, len };
+        schedule[t] = ScheduledFrame {
+            bytes: p,
+            len,
+            jammed: false,
+        };
     }
     schedule
 }
 
-fn write_trace(path: &Path, report: &SwarmReport) -> Result<(), String> {
+fn write_trace(path: &Path, report: &SwarmReport, drones: usize) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
+    let state_words = drones * 4;
+    let delta_words = drones * 4;
+    let record_size = 8 + 4 * (state_words + delta_words);
     w.write_all(b"VLATR1\0\0").map_err(|e| e.to_string())?;
-    w.write_all(&1u32.to_le_bytes())
+    w.write_all(&2u32.to_le_bytes())
         .map_err(|e| e.to_string())?;
-    w.write_all(&(TICKS as u32).to_le_bytes())
+    w.write_all(&(report.ticks_run as u32).to_le_bytes())
         .map_err(|e| e.to_string())?;
-    w.write_all(&(RECORD_SIZE as u32).to_le_bytes())
+    w.write_all(&(record_size as u32).to_le_bytes())
         .map_err(|e| e.to_string())?;
-    w.write_all(&0u32.to_le_bytes())
+    w.write_all(&(drones as u32).to_le_bytes())
         .map_err(|e| e.to_string())?;
     for t in 0..report.ticks_run {
-        let tr = report.trace[t];
+        let tr = &report.trace[t];
         w.write_all(&(tr.status as u32).to_le_bytes())
             .map_err(|e| e.to_string())?;
         w.write_all(&[tr.kind, tr.intent, 0, 0])
             .map_err(|e| e.to_string())?;
-        for k in 0..STATE_WORDS {
+        for k in 0..state_words {
             w.write_all(&tr.state[k].to_le_bytes())
                 .map_err(|e| e.to_string())?;
         }
-        for j in 0..64usize {
+        for j in 0..delta_words {
             w.write_all(&tr.deltas[j].to_le_bytes())
                 .map_err(|e| e.to_string())?;
         }
@@ -724,7 +836,8 @@ fn write_trace(path: &Path, report: &SwarmReport) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_proof(root: &Path) -> Result<(), String> {
+pub fn run_proof(config: &RunConfig) -> Result<(), String> {
+    let root = &config.root;
     std::env::set_current_dir(root).map_err(|e| format!("chdir {}: {e}", root.display()))?;
     let build_root = "build";
     let cy_src = "cy/vla_policy.cy";
@@ -737,16 +850,28 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
     let hwx_bytes = policy.hwx_bytes;
     let weights_path = policy.weights_path.clone();
 
-    let vr = VrOperator::new()?;
-    let schedule = build_schedule(&vr);
-    let mut swarm = SwarmLoop::new(policy, vr);
+    let drones = config.drones;
+    let squads = config.squads();
+    let key_mode = config.key_seed_mode;
+    let vr = VrOperator::new_with_seed(drones, Some(config.key_seed))?;
+    let key_root = vr.key_root;
+    let schedule = build_schedule(&vr, drones, squads);
+    let hardware_label = match config.hardware.as_ref() {
+        Some(t) => t.label(),
+        None => "none".to_string(),
+    };
+    let hardware = match config.hardware.as_ref() {
+        Some(t) => Some(HardwareLink::open(t)?),
+        None => None,
+    };
+    let mut swarm = SwarmLoop::new(policy, vr, drones).with_hardware(hardware);
     let report = swarm.run_hot_loop(&schedule);
 
     std::fs::create_dir_all("witness").map_err(|e| format!("witness dir: {e}"))?;
     let trace_path = Path::new("witness/vla_trace.bin");
     let ledger_path = Path::new("witness/vla_flight_ledger.jsonl");
     let cert_path = Path::new("witness/vla_certificate.json");
-    write_trace(trace_path, &report)?;
+    write_trace(trace_path, &report, drones)?;
     let trace_bytes =
         std::fs::read(trace_path).map_err(|e| format!("read {}: {e}", trace_path.display()))?;
     let trace_sha = sha256_hex(&trace_bytes);
@@ -776,24 +901,53 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
         && parity.max_abs_diff_gpu_cpu == 0.0
         && report.live_ane_cpu_max_diff == 0.0;
     let alloc_ok = report.hot_loop_allocs == 0;
-    let latency_ok = report.p50_ms < 0.50 && report.p99_ms < 1.00 && report.p50_ms <= report.p99_ms;
-    let attack_ok = report.rejected == 372
-        && report.rollbacks == 372
+    let p50_limit = 0.5 + 0.25 * squads as f64;
+    let p99_limit = 1.0 + 0.50 * squads as f64;
+    let latency_ok =
+        report.p50_ms < p50_limit && report.p99_ms < p99_limit && report.p50_ms <= report.p99_ms;
+    let attack_total = ATTACKS as u64 + report.rejected_jammed;
+    let attack_ok = report.rejected == attack_total
+        && report.rollbacks == attack_total
         && report.xor_diff == 0
         && report.rejected_spoofed == 93
         && report.rejected_replayed == 93
         && report.rejected_malformed == 93
-        && report.rejected_yao == 93;
-    let collision_ok = report.obstacle_collisions == 0;
+        && report.rejected_yao == 93
+        && report.rejected_jammed > 0;
+    let collision_ok = report.obstacle_collisions == 0 && report.geofence_breaches == 0;
+    let safety_ok = report.safety_selftest
+        && report.safety_violations == 0
+        && report.safety_checks == TICKS as u64;
+    let mesh_ok = report.rejected_jammed > 0;
     let ledger_ok = report.ledger_verified && report.ledger_entries == TICKS;
+    let hardware_ok = report.hardware_errors == 0
+        && (config.hardware.is_none() || report.hardware_packets == (TICKS * squads) as u64);
     let run_ok = report.ticks_run == TICKS && report.error_code == 0;
-    let all_ok =
-        parity_ok && alloc_ok && latency_ok && attack_ok && collision_ok && ledger_ok && run_ok;
+    let all_ok = parity_ok
+        && alloc_ok
+        && latency_ok
+        && attack_ok
+        && collision_ok
+        && safety_ok
+        && mesh_ok
+        && ledger_ok
+        && hardware_ok
+        && run_ok;
 
     let cert = json!({
-        "schema": "coyote-vla-certificate-v1",
+        "schema": "coyote-vla-certificate-v2",
         "engine": "coyote-vla",
         "title": "Bare-Metal Apple Neural Engine Vision-Language-Action & Reversible Swarm Control Engine",
+        "deployment": {
+            "drones": drones,
+            "squads": squads,
+            "ticks": report.ticks_run,
+            "key_mode": key_mode,
+            "key_root_sha256": hex_bytes(&key_root),
+            "mesh": "jamming_resilient_squad_mesh",
+            "hardware_target": hardware_label,
+            "frame_version": 2
+        },
         "source": {
             "cy_source": cy_src,
             "cy_source_sha256": cy_sha,
@@ -805,7 +959,8 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
         },
         "proofs": {
             "ticks": report.ticks_run,
-            "drones": DRONES,
+            "drones": drones,
+            "squads": squads,
             "hot_loop_allocs": report.hot_loop_allocs,
             "three_plane_vectors": parity.vectors,
             "three_plane_mismatches": parity.mismatches,
@@ -815,10 +970,20 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
             "p99_ms": report.p99_ms,
             "max_ms": report.max_ms,
             "rejected_packets": report.rejected,
+            "rejected_attacks": ATTACKS,
+            "jammed_packets": report.rejected_jammed,
             "rollbacks": report.rollbacks,
             "xor_diff": report.xor_diff,
             "obstacle_collisions": report.obstacle_collisions,
             "min_obstacle_margin2_q16": report.min_obstacle_margin2,
+            "geofence_breaches": report.geofence_breaches,
+            "min_geofence_margin_q16": report.min_geofence_margin,
+            "safety_checks": report.safety_checks,
+            "safety_violations": report.safety_violations,
+            "safety_selftest": report.safety_selftest,
+            "hardware_packets": report.hardware_packets,
+            "hardware_errors": report.hardware_errors,
+            "mesh_verified": mesh_ok,
             "intent_overrides": report.intent_overrides,
             "accepted_operator": report.accepted_operator,
             "accepted_radio": report.accepted_radio,
@@ -829,13 +994,15 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
             "ledger_file": "witness/vla_flight_ledger.jsonl",
             "ledger_sha256": ledger_sha,
             "trace_file": "witness/vla_trace.bin",
-            "trace_sha256": trace_sha
+            "trace_sha256": trace_sha,
+            "trace_format": "v2"
         },
         "rejections": {
             "spoofed": report.rejected_spoofed,
             "replayed": report.rejected_replayed,
             "malformed": report.rejected_malformed,
             "yao_garbled": report.rejected_yao,
+            "jammed": report.rejected_jammed,
             "total": report.rejected
         },
         "phase_ns": {
@@ -865,12 +1032,13 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
             .max_abs_diff_ane_gpu
             .max(parity.max_abs_diff_ane_cpu)
             .max(parity.max_abs_diff_gpu_cpu),
-        report.live_ane_cpu_max_diff
+        parity.max_abs_diff_ane_cpu.max(report.live_ane_cpu_max_diff)
     );
     println!(
-        "COYOTE_VLA_PROOF ticks={} drones={} hot_loop_allocs={} parity_max_abs_diff={:.6} p50_ms={:.6} p99_ms={:.6} max_ms={:.6} rejected={} rollbacks={} xor_diff={} obstacle_collisions={} ledger_verified={} ledger_entries={} ledger_head={}",
+        "COYOTE_VLA_PROOF ticks={} drones={} squads={} hot_loop_allocs={} parity_max_abs_diff={:.6} p50_ms={:.6} p99_ms={:.6} max_ms={:.6} rejected={} jammed={} rollbacks={} xor_diff={} obstacle_collisions={} geofence_breaches={} safety_violations={} mesh_verified={} ledger_verified={} ledger_entries={} ledger_head={}",
         report.ticks_run,
-        DRONES,
+        report.drones,
+        report.squads,
         report.hot_loop_allocs,
         parity
             .max_abs_diff_ane_gpu
@@ -881,19 +1049,24 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
         report.p99_ms,
         report.max_ms,
         report.rejected,
+        report.rejected_jammed,
         report.rollbacks,
         report.xor_diff,
         report.obstacle_collisions,
+        report.geofence_breaches,
+        report.safety_violations,
+        mesh_ok,
         report.ledger_verified,
         report.ledger_entries,
         ledger_head
     );
     println!(
-        "COYOTE_VLA_REJECTIONS spoofed={} replayed={} malformed={} yao_garbled={} total={}",
+        "COYOTE_VLA_REJECTIONS spoofed={} replayed={} malformed={} yao_garbled={} jammed={} total={}",
         report.rejected_spoofed,
         report.rejected_replayed,
         report.rejected_malformed,
         report.rejected_yao,
+        report.rejected_jammed,
         report.rejected
     );
     println!(
@@ -906,6 +1079,10 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
         report.ane_p99_ns,
         report.vr_p99_ns,
         report.actuator_p99_ns
+    );
+    println!(
+        "COYOTE_VLA_HARDWARE target={} packets={} errors={}",
+        hardware_label, report.hardware_packets, report.hardware_errors
     );
     println!("COYOTE_VLA_CERTIFICATE {}", cert_path.display());
 
@@ -929,8 +1106,17 @@ pub fn run_proof(root: &Path) -> Result<(), String> {
         if !collision_ok {
             reasons.push("collision");
         }
+        if !safety_ok {
+            reasons.push("safety");
+        }
+        if !mesh_ok {
+            reasons.push("mesh");
+        }
         if !ledger_ok {
             reasons.push("ledger");
+        }
+        if !hardware_ok {
+            reasons.push("hardware");
         }
         return Err(format!("proof gates failed: {}", reasons.join(",")));
     }
@@ -942,26 +1128,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forward_then_inverse_is_bit_exact() {
-        let mut state = initial_state();
+    fn forward_then_inverse_is_bit_exact_for_256_drones() {
+        let drones = 256usize;
+        let squads = drones / SQUAD_SIZE;
+        let mut state = formation::initial_state(drones, squads);
         for (i, word) in state.iter_mut().enumerate() {
             *word = word.wrapping_mul(3).wrapping_add(i as i64 * 17);
         }
-        let original = state;
-        let deltas: [i32; 64] = std::array::from_fn(|i| ((i as i32 * 37) % 23) - 11);
+        let original = state.clone();
+        let deltas: Vec<i32> = (0..drones * 4)
+            .map(|i| ((i as i32 * 37) % 23) - 11)
+            .collect();
         for tick in 0..8u32 {
-            step_forward(&mut state, tick, &deltas);
-            step_inverse(&mut state, tick, &deltas);
+            step_forward(&mut state, drones, squads, tick, &deltas);
+            step_inverse(&mut state, drones, squads, tick, &deltas);
             assert_eq!(state, original, "rollback differs at tick {tick}");
         }
     }
 
     #[test]
-    fn feature_intent_is_one_hot() {
-        let state = initial_state();
-        let mut feat = [0i32; 96];
-        build_features(7, &state, 3, &mut feat);
-        assert_eq!(feat[80..96].iter().filter(|&&v| v == 1).count(), 1);
-        assert_eq!(feat[83], 1);
+    fn squad_feature_intent_is_one_hot_and_matches_across_lanes() {
+        let drones = 256usize;
+        let squads = drones / SQUAD_SIZE;
+        let state = formation::initial_state(drones, squads);
+        let mut f0 = [0i32; 96];
+        let mut f5 = [0i32; 96];
+        build_squad_features(7, 0, drones, &state, 3, &mut f0);
+        build_squad_features(7, 5, drones, &state, 3, &mut f5);
+        assert_eq!(f0[80..96].iter().filter(|&&v| v == 1).count(), 1);
+        assert_eq!(f0[83], 1);
+        assert_eq!(f0, f5, "squad lanes must see identical local features");
     }
 }

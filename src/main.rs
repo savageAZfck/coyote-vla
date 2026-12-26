@@ -2,6 +2,7 @@
 //! Reversible Swarm Control Engine.
 
 #![deny(warnings)]
+#![recursion_limit = "256"]
 #![allow(clippy::needless_range_loop)]
 
 #[path = "../third_party/coyote-apple/src/alloc_count.rs"]
@@ -16,6 +17,12 @@ pub mod gpu_emit;
 pub mod gpu_rt;
 
 mod ane_hwx_runner;
+mod config;
+mod formation;
+mod geofence;
+mod hardware;
+mod mesh;
+mod safety;
 mod swarm_loop;
 mod vr_operator;
 mod witness;
@@ -35,7 +42,7 @@ fn root_arg(args: &[String]) -> Result<PathBuf, String> {
 fn print_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(
         out,
-        "usage: coyote-vla [prove [root] | verify [root] | doctor [root] | version | help]"
+        "usage: coyote-vla [prove [root] [--drones N] [--key-seed-file PATH] [--demo-keys] [--hardware udp:HOST:PORT|serial:/dev/PATH] | verify [root] | doctor [root] | version | help]"
     )
 }
 
@@ -154,7 +161,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("prove");
     let result = match cmd {
-        "prove" => root_arg(&args).and_then(|root| swarm_loop::run_proof(&root)),
+        "prove" => config::parse_prove_args(&args[2..]).and_then(|cfg| swarm_loop::run_proof(&cfg)),
         "verify" => {
             root_arg(&args).and_then(|root| witness::verify(&root).map(|s| println!("{s}")))
         }

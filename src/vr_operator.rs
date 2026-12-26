@@ -8,22 +8,25 @@
 //!      coyote-apple's `enc_rev` (16-byte wire labels, `cyenc-gate` SHA-256
 //!      table pads, color-bit row selection)
 //!
-//! The hot path `verify` performs no Rust heap allocation. A rejected frame
-//! leaves `last_seq` untouched so the caller's uncall rollback restores the
-//! swarm state bit-for-bit.
+//! Frame v2 uses a 16-bit node id, so one operator/radio link addresses up to
+//! 65,520 nodes. The hot path `verify` performs no Rust heap allocation. A
+//! rejected frame leaves `last_seq` untouched so the caller's uncall rollback
+//! restores the swarm state bit-for-bit.
 
+use crate::config::{MAX_DRONES, MIN_DRONES, SQUAD_SIZE};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 
-pub const NODES: usize = 16;
 pub const FRAME_LEN: usize = 160;
+pub const FRAME_MAGIC: &[u8; 4] = b"VLA2";
+pub const FRAME_VERSION: u8 = 2;
 pub const OFF_MAGIC: usize = 0;
 pub const OFF_VERSION: usize = 4;
 pub const OFF_KIND: usize = 5;
 pub const OFF_NODE: usize = 6;
-pub const OFF_INTENT: usize = 7;
-pub const OFF_SEQ: usize = 8;
-pub const OFF_TICK: usize = 12;
+pub const OFF_INTENT: usize = 8;
+pub const OFF_SEQ: usize = 9;
+pub const OFF_TICK: usize = 13;
 pub const OFF_LABELS: usize = 36;
 pub const OFF_SIG: usize = 68;
 pub const SIG_END: usize = 132;
@@ -31,6 +34,8 @@ pub const KIND_OPERATOR: u8 = 1;
 pub const KIND_RADIO: u8 = 2;
 
 const LABEL_BYTES: usize = 16;
+/// Public deterministic seed used only when `--demo-keys` is passed explicitly.
+pub const DEMO_ROOT_SEED: [u8; 32] = *b"coyote-vla-demo-node-key-seed-01";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
@@ -38,6 +43,7 @@ pub enum RejectReason {
     Replayed,
     Spoofed,
     YaoGarbled,
+    Jammed,
 }
 
 impl RejectReason {
@@ -48,6 +54,7 @@ impl RejectReason {
             RejectReason::Replayed => 3,
             RejectReason::Spoofed => 2,
             RejectReason::YaoGarbled => 5,
+            RejectReason::Jammed => 6,
         }
     }
 }
@@ -104,26 +111,53 @@ fn gate_row(ctrl: &[u8; 16], tgt: &[u8; 16]) -> usize {
 
 pub struct VrOperator {
     keys: Vec<Ed25519KeyPair>,
-    pubkeys: [[u8; 32]; NODES],
-    last_seq: [i64; NODES],
+    pubkeys: Vec<[u8; 32]>,
+    last_seq: Vec<i64>,
     ctrl_valid: [u8; 16],
     tgt_valid: [u8; 16],
     expected_out: [u8; 16],
     gate_table: [[u8; 16]; 4],
+    pub key_root: [u8; 32],
 }
 
 impl VrOperator {
-    pub fn new() -> Result<Self, String> {
-        let mut keys = Vec::with_capacity(NODES);
-        let mut pubkeys = [[0u8; 32]; NODES];
-        for i in 0..NODES {
-            let seed = h32(&[b"coyote-vla-node-seed-v1", &(i as u32).to_be_bytes()]);
+    #[cfg(test)]
+    pub fn new(drones: usize) -> Result<Self, String> {
+        Self::new_with_seed(drones, None)
+    }
+
+    pub fn new_with_seed(drones: usize, external_seed: Option<[u8; 32]>) -> Result<Self, String> {
+        if !(MIN_DRONES..=MAX_DRONES).contains(&drones) || drones % SQUAD_SIZE != 0 {
+            return Err(format!(
+                "VrOperator needs {MIN_DRONES}..={MAX_DRONES} drones in steps of {SQUAD_SIZE}, got {drones}"
+            ));
+        }
+        let root_seed = external_seed.unwrap_or(DEMO_ROOT_SEED);
+        if drones > MAX_DRONES || drones > u16::MAX as usize {
+            return Err(format!("too many nodes for frame v2: {drones}"));
+        }
+        let mut keys = Vec::with_capacity(drones);
+        let mut pubkeys = Vec::with_capacity(drones);
+        for i in 0..drones {
+            let seed = h32(&[
+                b"coyote-vla-node-key-v2".as_slice(),
+                &root_seed[..],
+                &(i as u32).to_be_bytes(),
+            ]);
             let kp = Ed25519KeyPair::from_seed_unchecked(&seed)
                 .map_err(|e| format!("ed25519 node {i}: {e}"))?;
             let pk = kp.public_key();
-            pubkeys[i].copy_from_slice(pk.as_ref());
+            let mut pk_bytes = [0u8; 32];
+            pk_bytes.copy_from_slice(pk.as_ref());
+            pubkeys.push(pk_bytes);
             keys.push(kp);
         }
+        let mut kh = Sha256::new();
+        for pk in &pubkeys {
+            kh.update(pk);
+        }
+        let mut key_root = [0u8; 32];
+        key_root.copy_from_slice(&kh.finalize());
 
         let yao_seed = h32(&[b"coyote-vla-enc-rev-seed-v1"]);
         let l1 = labels_for(&yao_seed, 1); // control wire
@@ -152,11 +186,12 @@ impl VrOperator {
         Ok(VrOperator {
             keys,
             pubkeys,
-            last_seq: [-1i64; NODES],
+            last_seq: vec![-1i64; drones],
             ctrl_valid,
             tgt_valid,
             expected_out,
             gate_table,
+            key_root,
         })
     }
 
@@ -184,7 +219,7 @@ impl VrOperator {
                 reason: RejectReason::Malformed,
             };
         }
-        if &frame[0..4] != b"VLA1" || frame[4] != 1 {
+        if &frame[0..4] != FRAME_MAGIC || frame[4] != FRAME_VERSION {
             return Verdict::Rejected {
                 reason: RejectReason::Malformed,
             };
@@ -195,8 +230,8 @@ impl VrOperator {
                 reason: RejectReason::Malformed,
             };
         }
-        let node = frame[OFF_NODE] as usize;
-        if node >= NODES {
+        let node = u16::from_be_bytes([frame[OFF_NODE], frame[OFF_NODE + 1]]) as usize;
+        if node >= self.pubkeys.len() {
             return Verdict::Rejected {
                 reason: RejectReason::Spoofed,
             };
@@ -244,29 +279,29 @@ impl VrOperator {
     /// labels so the signature path succeeds and only the garbled gate fails.
     pub fn build_packet(
         &self,
-        node_id: u8,
+        node_id: usize,
         kind: u8,
         intent: u8,
         tick: u32,
         corrupt_yao: bool,
     ) -> [u8; FRAME_LEN] {
+        assert!(node_id < self.keys.len(), "node id out of range");
         let mut p = [0u8; FRAME_LEN];
-        p[0..4].copy_from_slice(b"VLA1");
-        p[OFF_VERSION] = 1;
+        p[OFF_MAGIC..OFF_MAGIC + 4].copy_from_slice(FRAME_MAGIC);
+        p[OFF_VERSION] = FRAME_VERSION;
         p[OFF_KIND] = kind;
-        p[OFF_NODE] = node_id;
+        p[OFF_NODE..OFF_NODE + 2].copy_from_slice(&(node_id as u16).to_be_bytes());
         p[OFF_INTENT] = intent;
         let seq = tick.wrapping_add(1);
         p[OFF_SEQ..OFF_SEQ + 4].copy_from_slice(&seq.to_be_bytes());
         p[OFF_TICK..OFF_TICK + 4].copy_from_slice(&tick.to_be_bytes());
-        p[16..18].copy_from_slice(&0xFFFFu16.to_be_bytes());
         p[20..36].copy_from_slice(&[intent; 16]);
         p[OFF_LABELS..OFF_LABELS + 16].copy_from_slice(&self.ctrl_valid);
         p[OFF_LABELS + 16..OFF_LABELS + 32].copy_from_slice(&self.tgt_valid);
         if corrupt_yao {
             p[OFF_LABELS] ^= 0x01;
         }
-        let key = &self.keys[node_id as usize];
+        let key = &self.keys[node_id];
         let sig = key.sign(&p[0..OFF_LABELS + 32]);
         p[OFF_SIG..SIG_END].copy_from_slice(sig.as_ref());
         p
@@ -279,7 +314,7 @@ impl VrOperator {
 
     #[inline]
     pub fn corrupt_node(p: &mut [u8; FRAME_LEN]) {
-        p[OFF_NODE] = 1;
+        p[OFF_NODE + 1] ^= 0x01;
     }
 
     #[inline]
@@ -294,7 +329,7 @@ mod tests {
 
     #[test]
     fn valid_frame_is_accepted_then_replay_rejected() {
-        let mut vr = VrOperator::new().expect("operator");
+        let mut vr = VrOperator::new(16).expect("operator");
         let packet = vr.build_packet(0, KIND_OPERATOR, 5, 12, false);
         match vr.verify(&packet, FRAME_LEN, 12) {
             Verdict::Accepted { kind, intent } => {
@@ -313,7 +348,7 @@ mod tests {
 
     #[test]
     fn all_rejection_classes_are_covered() {
-        let mut vr = VrOperator::new().expect("operator");
+        let mut vr = VrOperator::new(16).expect("operator");
 
         let mut malformed = vr.build_packet(0, KIND_RADIO, 1, 7, false);
         VrOperator::corrupt_magic(&mut malformed);
@@ -352,5 +387,22 @@ mod tests {
                 reason: RejectReason::Replayed
             }
         ));
+    }
+
+    #[test]
+    fn scales_past_256_to_1024_signed_nodes_and_external_seed() {
+        let mut vr = VrOperator::new(1024).expect("1024 nodes");
+        let packet = vr.build_packet(1023, KIND_RADIO, 2, 41, false);
+        assert!(matches!(
+            vr.verify(&packet, FRAME_LEN, 41),
+            Verdict::Accepted { .. }
+        ));
+        let ext = VrOperator::new_with_seed(512, Some([9u8; 32])).expect("external seed");
+        let demo = VrOperator::new(512).expect("demo seed");
+        assert_ne!(ext.key_root, demo.key_root);
+        assert!(VrOperator::new(0).is_err());
+        assert!(VrOperator::new(24).is_err());
+        assert!(VrOperator::new(272).is_ok(), "272 nodes must be supported");
+        assert!(VrOperator::new(MAX_DRONES + 16).is_err());
     }
 }

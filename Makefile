@@ -40,11 +40,12 @@ package: build
 	bash scripts/package.sh "$(VERSION)" "$(HOST_TARGET)"
 
 install: build
-	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/coyote-vla/cy" "$(DESTDIR)$(PREFIX)/share/coyote-vla/film/fonts"
+	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/coyote-vla/cy" "$(DESTDIR)$(PREFIX)/share/coyote-vla/film/fonts" "$(DESTDIR)$(PREFIX)/share/coyote-vla/docs"
 	install -m 0755 target/release/coyote-vla target/release/render-vla "$(DESTDIR)$(PREFIX)/bin/"
 	install -m 0644 cy/vla_policy.cy cy/vla_policy_weights.safetensors "$(DESTDIR)$(PREFIX)/share/coyote-vla/cy/"
 	install -m 0644 film/fonts/*.bin.gz "$(DESTDIR)$(PREFIX)/share/coyote-vla/film/fonts/"
 	install -m 0644 README.md PROP_LICENSE.txt THIRD_PARTY_NOTICES.md LIMITS.md SECURITY.md "$(DESTDIR)$(PREFIX)/share/coyote-vla/"
+	install -m 0644 docs/PRODUCTION.md docs/RESEARCH.md "$(DESTDIR)$(PREFIX)/share/coyote-vla/docs/"
 	@echo "Installed to $(DESTDIR)$(PREFIX)/bin and $(DESTDIR)$(PREFIX)/share/coyote-vla"
 
 clean:

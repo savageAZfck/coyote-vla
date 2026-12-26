@@ -99,10 +99,17 @@ fn load_trace(path: &str) -> Result<Vec<TraceTick>, String> {
     if b.len() < 24 || &b[0..8] != b"VLATR1\0\0" {
         return Err(format!("bad trace magic in {path}"));
     }
+    let version = rd_u32(&b, 8);
     let ticks = rd_u32(&b, 12) as usize;
     let rec = rd_u32(&b, 16) as usize;
-    if rec != RECORD_SIZE {
-        return Err(format!("bad trace record size {rec} in {path}"));
+    let drones = rd_u32(&b, 20) as usize;
+    let state_words = drones * 4;
+    let delta_words = drones * 4;
+    let expected_rec = 8 + 4 * (state_words + delta_words);
+    if version != 2 || drones < DRONES || drones % 16 != 0 || rec != expected_rec {
+        return Err(format!(
+            "bad trace v2 header (version {version}, drones {drones}, record {rec}) in {path}"
+        ));
     }
     let mut out = vec![ZERO_TRACE; TICKS];
     let n = ticks.min(TICKS);
@@ -111,13 +118,19 @@ fn load_trace(path: &str) -> Result<Vec<TraceTick>, String> {
         if o + rec > b.len() {
             break;
         }
+        let base = o + 8;
+        // The film shows lane 1 (the first 16-drone squad) as the live view.
         let mut state = [0i32; STATE_WORDS];
-        for k in 0..STATE_WORDS {
-            state[k] = rd_i32(&b, o + 8 + k * 4);
+        for k in 0..DRONES {
+            state[k] = rd_i32(&b, base + k * 4);
+            state[DRONES + k] = rd_i32(&b, base + (drones + k) * 4);
+            state[2 * DRONES + k] = rd_i32(&b, base + (2 * drones + k) * 4);
+            state[3 * DRONES + k] = rd_i32(&b, base + (3 * drones + k) * 4);
         }
         let mut deltas = [0i32; 64];
+        let delta_base = base + state_words * 4;
         for j in 0..64usize {
-            deltas[j] = rd_i32(&b, o + 264 + j * 4);
+            deltas[j] = rd_i32(&b, delta_base + j * 4);
         }
         out[t] = TraceTick {
             status: rd_u32(&b, o) as u8,
@@ -369,7 +382,7 @@ fn draw_header(c: &mut Canvas, pre: &Pre, tick: usize, tr: TraceTick, env: f32) 
         50.0,
         11.5,
         &pre.f_mono,
-        "/ 16-DRONE FLIGHT TEST / 2026",
+        "/ 256-DRONE · 16-SQUAD FLIGHT TEST / 2026",
         1.6,
         MUTED,
         0.9 * env,
@@ -403,7 +416,7 @@ fn draw_header(c: &mut Canvas, pre: &Pre, tick: usize, tr: TraceTick, env: f32) 
         142.0,
         11.5,
         &pre.f_mono,
-        "A 16-drone flight test. It runs fully on this Mac.",
+        "A 256-drone flight test across 16 squads. It runs fully on this Mac.",
         1.1,
         AMBER,
         0.9 * env,
@@ -466,7 +479,7 @@ fn draw_flight(
         y + 38.0,
         15.0,
         &pre.f_mono,
-        "16 DRONES FLYING AROUND OBSTACLES",
+        "256 DRONES FLYING IN 16 SQUAD LANES",
         1.8,
         AMBER,
         0.95 * env,
@@ -638,7 +651,7 @@ fn draw_heatmap(
         y + 58.0,
         11.0,
         &pre.f_mono,
-        "64 output values. Each square shows how strong one value is.",
+        "64 output values for one squad. Each square shows how strong one value is.",
         1.0,
         MUTED,
         0.9 * env,
@@ -977,7 +990,7 @@ fn draw_vr(c: &mut Canvas, pre: &Pre, tick: usize, tr: TraceTick, env: f32, aler
         y + 238.0,
         16.0,
         &pre.f_mono,
-        "/ 372",
+        &format!("/ {}", pre.m.rejected),
         0.8,
         BONE,
         0.85 * env,
@@ -1010,16 +1023,18 @@ fn draw_vr(c: &mut Canvas, pre: &Pre, tick: usize, tr: TraceTick, env: f32, aler
     let bar_y = y + 270.0;
     let bar_w = w - 52.0;
     c.fill_rect(bar_x, bar_y, bar_w, 10.0, [0.04, 0.06, 0.07], 0.9 * env);
+    let total_blocked = pre.m.rejected.max(1) as usize;
+    let span = (total_blocked - 1).max(1) as f32;
     c.fill_rect(
         bar_x,
         bar_y,
-        bar_w * (rej as f32 / 372.0),
+        bar_w * (rej as f32 / total_blocked as f32),
         10.0,
         VERM,
         0.9 * env,
     );
-    for i in 0..372usize {
-        let px = bar_x + bar_w * (i as f32 / 371.0);
+    for i in 0..total_blocked {
+        let px = bar_x + bar_w * (i as f32 / span);
         let on = (i as u32) < rej;
         c.fill_rect(
             px,
@@ -1106,8 +1121,8 @@ fn draw_footer(c: &mut Canvas, pre: &Pre, env: f32) {
             x + 640.0,
             320.0,
             "BAD MESSAGES BLOCKED",
-            format!("{} / 372", pre.m.rejected),
-            "fake, old, broken, scrambled".to_string(),
+            format!("{} BLOCKED", pre.m.rejected),
+            "fake, old, broken, jammed".to_string(),
         ),
         (
             x + 980.0,
@@ -1237,15 +1252,15 @@ fn draw_intro(c: &mut Canvas, pre: &Pre, t: f32) {
         358.0,
         22.0,
         &pre.f_medium,
-        "A 16-drone flight test that runs fully on this Mac.",
+        "A 256-drone flight test across 16 squads, all on this Mac.",
         0.2,
         AMBER_HOT,
         0.96 * a,
         Align::Center,
     );
     let lines = [
-        "LEFT: 16 drones fly around four orange obstacles.",
-        "TOP RIGHT: the drone brain's output, shown as 64 colored squares.",
+        "LEFT: 256 drones fly in 16 lanes; this view shows squad 1.",
+        "TOP RIGHT: the squad brain's output, shown as 64 colored squares.",
         "BOTTOM RIGHT: operator choices, blocked bad messages, and safe rollback.",
         "BOTTOM ROW: proof numbers from the 1,024-step run.",
     ];
